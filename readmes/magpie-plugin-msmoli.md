@@ -222,7 +222,10 @@ WSL). npm 12 blocks `npx github:…` by default, so don't start from that.
 `npx`, `magpie plugin add magpie-plugin-msmoli` and `magpie plugin update` all
 follow the npm package. The current release is **0.3.0**: one provider for
 both sites, the row-level ledger dedupe, the chunked-echo masking, and the
-budgets this document describes.
+budgets this document describes. Everything merged to `main` after the 0.3.0
+tag — the masking fixes this document's later sections describe — is in a
+clone and in the next release, not in that package yet; `magpie plugin update`
+moves you when that release lands.
 
 If you are on **0.2.0**, that version ships an older `bin/sync.mjs` with both
 directions, but it keeps the international site in a second provider and
@@ -239,7 +242,7 @@ It syncs the **domestic site only**: the built-in preset it reads is the
 | `--to-preset` | The other way round; a preset that already holds a different key needs `--force` |
 | `--force` | Replace a single existing plugin account whose key differs |
 | `--from <id>` | Pick the preset when more than one provider could be it |
-| `--dry-run` | Print the commands, masked, without running them or writing anything; no magpie binary needed. Exits 0 whether or not there is work — the verdict belongs to `--status`, which exits 1 when there is something to run. A plan it refuses (a mismatched key, a different `--dir`) still exits 1: the refusal is the answer |
+| `--dry-run` | Print the commands, masked, without running them or writing anything; no magpie binary needed. Exits 0 whether or not there is work — the verdict belongs to `--status`, which exits 1 when there is something to run. A plan it refuses for its own reason (a mismatched key) still exits 1: the refusal is the answer. The `--dir`/`--magpie` folder check asks the binary where it would write, so it runs only when a command would actually run; a dry run has no binary to ask and does not make that check |
 | `--dir <folder>` | Where magpie's config is (a portable install's `data` folder) |
 | `--magpie <path>` | Path to the magpie binary; a bare `magpie` is refused |
 | `--version` | Print the version (read from the package's own `package.json`) |
@@ -619,6 +622,17 @@ A key quoted in a frame keeps the frame: `(ghp_…Qrst)`, `[ghp_…]`, `"ghp_…
 The mask spends four characters at each end on the key's own, so the brackets
 are printed as written rather than eaten by it.
 
+Two key-shaped halves with no vendor front (`AbCd1234EfGh5678 IjKl9012MnOp3456`)
+are read as one cut key and masked once: they can be a cut key's halves, and
+two masks kept eight characters at the seam. Two keys that show their fronts
+(`ms-aaaa…5555 ms-zzzz…5555`) stay two masks.
+
+Some ordinary text is masked because it cannot be told from a key: a source
+line of capitalised words (`calculateMonthlyInvoiceTotal`), a comma-joined list
+of model names, and a table of columns all have the shape of a key cut up the
+same way, and a reading that left them alone would leave that key alone too.
+This is the mask's safe direction, and it is the trade it makes.
+
 The plugin writes two things, both onto the sign-in it already has and through
 the host's own `client.auth.set`: the nickname, as `accountId` (so the card
 reads "Mison" instead of "API key …a1b2"), and, for an international account,
@@ -662,15 +676,20 @@ The terms and risks are in
   under one two-minute budget. A hook cut short answers `failed`, the host
   retries in half an hour, and the retry reads the ledger first, so nothing is
   lost.
-- **What a 401 or a 403 says.** A 401 signs the account out only when it
-  reads as the site refusing the token — "unauthorized", an invalid or expired
-  token, a refusal in Chinese ("请先登录", "登录状态已失效"), an empty JSON
-  object, or a code of 401 — and never when it names the path instead ("proxy
-  authentication required", a gateway's page, a bodyless 401). A 403 is
-  reported as ModelScope's risk control only when it carries ModelScope's
-  shape; a proxy's 403 page is reported as an ordinary refusal. A sign-in
-  that was refused after the day's credits landed reports the expiry but
-  keeps the day's answer.
+- **What a 401 or a 403 says.** A 401 marks the sign-in expired only when it
+  reads as the site refusing the token — an HTTP 401 in the site's own words
+  ("unauthorized", an invalid or expired token, a refusal in Chinese
+  ("请先登录", "登录状态已失效"), an empty JSON object), or a 200 envelope
+  whose `Code`/`code` is 401 — and never when it names the path instead
+  ("proxy authentication required", a gateway's page, a bodyless 401). The
+  mark is carried on a usage read (`signIn`), which magpie keeps; a
+  check-in's answer cannot carry it, because the host reads only its outcome,
+  credit, streak, message and time — so when the refusal arrives there, the
+  message says it ("但登录已失效（HTTP 401），请重新登录"). A 403 is reported
+  as ModelScope's risk control only when it carries ModelScope's shape; a
+  proxy's 403 page is reported as an ordinary refusal. A sign-in that was
+  refused after the day's credits landed reports the expiry but keeps the
+  day's answer.
 - **A body it doesn't understand is not read as zero.** A missing `data`, a
   list where an object belongs, a missing or non-numeric `available_balance`:
   a balance like that is a failure with its reason, because "0 魔粒可用"
@@ -694,7 +713,7 @@ The terms and risks are in
 |---|---|
 | `没有登录信息，请先登录` | `printf 'ms-token\n' \| magpie plugin login msmoli` |
 | No credit window on the card, or no check-in | Restart magpie; the plugin host caches. |
-| `failed` with HTTP 401 | The token was revoked, or belongs to the other site; `modelscope.cn` and `modelscope.ai` don't share tokens. When both sites refused the token in ModelScope's own words, the message names them (任一站点) and magpie signs the account out; when only a proxy or gateway answered 401, the message says 响应不是魔搭的 instead and the sign-in is left alone. When the key is spelled like a URL or a path, the message says so first — check the field, not the sign-in. Make a new token there and sign in again. |
+| `failed` with HTTP 401 | The token was revoked, or belongs to the other site; `modelscope.cn` and `modelscope.ai` don't share tokens. When both sites refused the token in ModelScope's own words, the message names them (任一站点), and the next usage read marks the sign-in expired — magpie then shows the account as needing a new sign-in. The check-in's own answer cannot do that: magpie reads only its outcome, credit, streak, message and time, so the card there carries the same words in the message. When only a proxy or gateway answered 401, the message says 响应不是魔搭的 instead and the sign-in is left alone. When the key is spelled like a URL or a path, the message says so first — check the field, not the sign-in. Make a new token there and sign in again. |
 | `failed` with HTTP 403, message says 被魔搭风控拒绝 | ModelScope's risk control refused the request; the token is fine. A check-in is asked again in 30 minutes; a usage read shows the 403 on the card until the next poll. |
 | `failed` with HTTP 403, message says 响应不是魔搭的 | The 403 is not ModelScope's — a proxy, a gateway or a captive portal answered in its own words. The token is not the problem: check the proxy/VPN the request goes through. |
 | Before the window: failed, with `09:56 后自动领取（北京时间，magpie 每半小时问一次，无需操作）` | Expected. See [When it claims](#when-it-claims-the-check-in-window). |
