@@ -325,6 +325,12 @@ export async function SenseNovaAuthPlugin({ client, magpie } = {}, options = {})
       p.npm ??= wire.npm;
       p.api ??= baseURL;
       p.models = { ...bootModels(), ...(p.models ?? {}) };
+      // SenseNova turns a JSON schema away with words of its own — it names
+      // neither response_format nor json_schema, so CORE's generic refusal
+      // matcher cannot see it (#3035). CORE reads these words from the
+      // provider config; the plugin only says what its upstream calls the
+      // refusal. compile_grammar also covers compile_grammar_error.
+      p.structuredOutputRefusals ??= ['guided_grammar', 'compile_grammar'];
     },
 
     provider: {
