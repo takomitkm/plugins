@@ -73,11 +73,11 @@ without the middleware. A fragment with no `index` and no `id` continues
 the last held call, so a vendor that sends `index` only on the first
 fragment is not split in two. A new call that carries no `index` is given
 one past the highest slot currently held on its own choice, so it never
-lands on a slot an explicit index or another choice already took. A
-fragment that repeats a call's `id` and
-carries no `index` continues that call as well, so a vendor that sends the
-id on every argument piece keeps one call; a different `id` is a different
-call, and the same `id` on two choices stays two calls. Some relays reuse
+collides with an explicit index or another held call on the same choice.
+A fragment that repeats a call's `id` and carries no `index` continues that
+call as well, so a vendor that sends the id on every argument piece keeps one
+call; a different `id` is a different call, and the same `id` on two choices
+stays two calls. Some relays reuse
 one id for several calls: once a hold's joined arguments are already a
 complete object (after the same repair this middleware applies at emission),
 a further same-id piece with a non-empty argument or a function name starts

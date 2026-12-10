@@ -1460,10 +1460,32 @@ test("STREAM-9: an explicit index 1 and an index-less new id stay two calls", ()
   expect(Object.keys(byId).sort()).toEqual(["a", "b"]);
   expect(byId.a.index).toBe(1);
   expect(byId.b.index).toBe(2);          // not 1: that slot was occupied
-  expect(JSON.parse(byId.a.function.arguments)).toEqual({ x: 1 });
-  expect(JSON.parse(byId.b.function.arguments)).toEqual({ y: 2 });
+  expect(byId.a.choiceSlot).toBe(0);
+  expect(byId.b.choiceSlot).toBe(0);
   expect(byId.a.function.name).toBe("t");
   expect(byId.b.function.name).toBe("u");
+  expect(JSON.parse(byId.a.function.arguments)).toEqual({ x: 1 });
+  expect(JSON.parse(byId.b.function.arguments)).toEqual({ y: 2 });
+  expect(byId.a.function.arguments).toBe('{"x":1}');
+  expect(byId.b.function.arguments).toBe('{"y":2}');
+});
+
+test("STREAM-9: an explicit index 5 and an index-less new id get slots 5 and 6", () => {
+  const c = ctx();
+  const out = stream(c, [
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 5, id: "a", type: "function", function: { name: "t", arguments: '{"x":1}' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: "b", type: "function", function: { name: "u", arguments: '{"y":2}' } }] } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+  ]);
+  const calls = emittedCalls(out);
+  expect(calls.length).toBe(2);
+  const byId = Object.fromEntries(calls.map((x) => [x.id, x]));
+  expect(byId.a.index).toBe(5);
+  expect(byId.b.index).toBe(6);          // one past the highest slot held, not length-based
+  expect(byId.a.function.name).toBe("t");
+  expect(byId.b.function.name).toBe("u");
+  expect(JSON.parse(byId.a.function.arguments)).toEqual({ x: 1 });
+  expect(JSON.parse(byId.b.function.arguments)).toEqual({ y: 2 });
 });
 
 test("STREAM-9: a new call after another choice finishes gets a fresh slot on its own choice", () => {
@@ -1482,11 +1504,19 @@ test("STREAM-9: a new call after another choice finishes gets a fresh slot on it
   expect(choice0.length).toBe(1);
   expect(choice1.length).toBe(2);
   expect(choice0[0].id).toBe("A");
-  expect(choice1.map((x) => x.id)).toEqual(["B", "C"]);
+  expect(choice0[0].index).toBe(0);
+  expect(choice0[0].function.name).toBe("t");
+  expect(JSON.parse(choice0[0].function.arguments)).toEqual({ a: 1 });
+  expect(choice1[0].id).toBe("B");
   expect(choice1[0].index).toBe(0);
-  expect(choice1[1].index).toBe(1);      // not 0: B still occupies it
+  expect(choice1[0].function.name).toBe("t");
   expect(JSON.parse(choice1[0].function.arguments)).toEqual({ b: 1 });
+  expect(choice1[1].id).toBe("C");
+  expect(choice1[1].index).toBe(1);      // not 0: B still occupies it
+  expect(choice1[1].function.name).toBe("t");
   expect(JSON.parse(choice1[1].function.arguments)).toEqual({ c: 1 });
+  expect(choice1[0].function.arguments).not.toContain('{"c":1}');
+  expect(choice1[1].function.arguments).not.toContain('{"b":1}');
 });
 
 test("STREAM-9: several index-less calls in one choice get consecutive slots", () => {
@@ -1499,8 +1529,17 @@ test("STREAM-9: several index-less calls in one choice get consecutive slots", (
   ]);
   const calls = emittedCalls(out);
   expect(calls.length).toBe(3);
-  expect(calls.map((x) => x.index).sort()).toEqual([0, 1, 2]);
-  expect(calls.map((x) => JSON.parse(x.function.arguments).n).sort()).toEqual([1, 2, 3]);
+  const byId = Object.fromEntries(calls.map((x) => [x.id, x]));
+  expect(byId.a.index).toBe(0);
+  expect(byId.b.index).toBe(1);
+  expect(byId.c.index).toBe(2);
+  for (const id of ["a", "b", "c"]) {
+    expect(byId[id].choiceSlot).toBe(0);
+    expect(byId[id].function.name).toBe("t");
+  }
+  expect(JSON.parse(byId.a.function.arguments)).toEqual({ n: 1 });
+  expect(JSON.parse(byId.b.function.arguments)).toEqual({ n: 2 });
+  expect(JSON.parse(byId.c.function.arguments)).toEqual({ n: 3 });
 });
 
 test("STREAM-9: explicit and automatic slots mix without clobbering", () => {
@@ -1517,7 +1556,14 @@ test("STREAM-9: explicit and automatic slots mix without clobbering", () => {
   expect(byId.X.index).toBe(2);
   expect(byId.Y.index).toBe(3);
   expect(byId.Z.index).toBe(0);
-  for (const id of ["X", "Y", "Z"]) expect(JSON.parse(byId[id].function.arguments).v).toBe({ X: 2, Y: 3, Z: 0 }[id]);
+  expect(byId.X.choiceSlot).toBe(0);
+  expect(byId.Y.choiceSlot).toBe(0);
+  expect(byId.Z.choiceSlot).toBe(1);
+  for (const id of ["X", "Y", "Z"]) {
+    expect(byId[id].function.name).toBe("t");
+    expect(JSON.parse(byId[id].function.arguments)).toEqual({ v: { X: 2, Y: 3, Z: 0 }[id] });
+  }
+  expect(byId.Y.function.arguments).not.toContain('{"v":2}');
 });
 
 test("STREAM-9: a no-index continuation still joins the choice's latest hold after allocation changes", () => {
@@ -1531,9 +1577,19 @@ test("STREAM-9: a no-index continuation still joins the choice's latest hold aft
   const calls = emittedCalls(out);
   expect(calls.length).toBe(2);
   const a = calls.find((x) => x.id === "a");
-  expect(a.function.arguments).toBe('{"a":1}');
+  const other = calls.find((x) => x.id === "other");
+  expect(a).toBeDefined();
+  expect(other).toBeDefined();
   expect(a.index).toBe(5);
+  expect(a.choiceSlot).toBe(0);
+  expect(a.function.name).toBe("t");
+  expect(a.function.arguments).toBe('{"a":1}');
   expect(JSON.parse(a.function.arguments)).toEqual({ a: 1 });
+  expect(other.index).toBe(0);
+  expect(other.choiceSlot).toBe(1);
+  expect(other.function.name).toBe("t");
+  expect(other.function.arguments).toBe('{"z":9}');
+  expect(JSON.parse(other.function.arguments)).toEqual({ z: 9 });
 });
 
 test("STREAM-9: repeated allocation after a choice's holds finish", () => {
@@ -1548,6 +1604,21 @@ test("STREAM-9: repeated allocation after a choice's holds finish", () => {
   ]);
   const calls = emittedCalls(out);
   expect(calls.length).toBe(3);
-  expect(calls.map((x) => x.id)).toEqual(["a", "b", "c"]);
-  expect(calls.map((x) => JSON.parse(x.function.arguments).v)).toEqual([1, 2, 3]);
+  const byId = Object.fromEntries(calls.map((x) => [x.id, x]));
+  expect(byId.a.index).toBe(0);
+  expect(byId.b.index).toBe(0);
+  // b was flushed and removed at its finish, so choice 1 holds no slot when c
+  // arrives and the allocator starts at 0 again. A real stream cannot send
+  // more calls for a choice after its finish_reason; this only checks that a
+  // cleaned-up choice does not inherit another choice's count.
+  expect(byId.c.index).toBe(0);
+  expect(byId.a.choiceSlot).toBe(0);
+  expect(byId.b.choiceSlot).toBe(1);
+  expect(byId.c.choiceSlot).toBe(1);
+  for (const id of ["a", "b", "c"]) {
+    expect(byId[id].function.name).toBe("t");
+  }
+  expect(JSON.parse(byId.a.function.arguments)).toEqual({ v: 1 });
+  expect(JSON.parse(byId.b.function.arguments)).toEqual({ v: 2 });
+  expect(JSON.parse(byId.c.function.arguments)).toEqual({ v: 3 });
 });
