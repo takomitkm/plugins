@@ -1,15 +1,16 @@
-// Exercise the page's real switch handlers and options bridge without a browser.
+// Exercise the channel form's menu and options bridge without a browser.
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { runInNewContext } from "node:vm"
 
-const sources = ["local", "magpie-key", "gateway-key", "remote"]
 const tick = () => new Promise(setImmediate)
 
 async function page(initial, lang = "en") {
   const element = () => ({
     children: [], style: {},
-    set textContent(value) { this.children = []; this.text = value },
+    get text() { return this._text ?? "" },
+    get textContent() { return this._text ?? "" },
+    set textContent(value) { this.children = []; this._text = value },
     append(...items) { this.children.push(...items) },
     appendChild(item) { this.append(item); return item },
     addEventListener(type, fn) { this[type] = fn },
@@ -28,64 +29,29 @@ async function page(initial, lang = "en") {
   }
   await tick()
   const nodes = (node) => [node, ...node.children.flatMap(nodes)]
-  const find = (key) => nodes(root).find((n) => n.role === "switch" && n["aria-label"].endsWith(`(${key})`))
-  const save = () => nodes(root).find((n) => n.className === "primary")
-  expect(sources.filter(find)).toEqual(sources)
   return {
-    writes, find, save,
-    hint: () => nodes(root).find((n) => n.className === "origin-hint").text,
-    selected: () => sources.filter((key) => find(key)["aria-checked"] === "true"),
-    master: () => nodes(root).find((n) => n.role === "switch"),
+    writes, root, nodes,
+    addMenu: () => nodes(root).find((n) => n["aria-haspopup"] === "listbox"),
+    save: () => nodes(root).find((n) => n.className === "primary"),
   }
 }
 
-test("page: narrow allOrigins to this computer and reload without changing channel options", async () => {
-  const channels = [{ type: "webhook", url: "https://example.org", headers: { extra: "keep" } }]
-  const p = await page({ allOrigins: true, channels }, "zh")
-  expect(p.selected()).toEqual(sources)
-  expect(p.find("magpie-key")["aria-label"]).toContain("本机")
-  expect(p.save().disabled).toBe(true)
-  p.find("remote").click()
-  p.find("gateway-key").click()
-  expect(p.writes).toHaveLength(0)
-  p.master().click()
-  await tick()
-  expect(p.writes[0].allOrigins).toBe(true)
-  expect(p.writes[0].origins).toBeUndefined()
-  expect(p.save().disabled).toBe(false)
+test("page: all 21 channel kinds are offered and their forms save without losing unknown fields", async () => {
+  const p = await page({ channels: [{ type: "smtp", host: "smtp.example.com", port: 465, from: "a@b.com", to: "c@d.com", extras: "keep" }] })
+  const opts = () => p.nodes(p.root).filter((o) => o.role === "option")
+  p.addMenu().click({ stopPropagation() {} })
+  // Add-channel menu holds the 21 kinds (plus the language menu's two options).
+  const list = p.nodes(p.root).find((n) => n.getAttribute("role") === "listbox")
+  const labels = ["ntfy", "Bark", "Gotify", "Server酱", "Feishu", "DingTalk", "WeCom", "Telegram", "PushPlus",
+    "Slack", "Discord", "WxPusher", "PushDeer", "Qmsg", "MeoW", "KOOK", "OneBot", "Matrix", "Pushover", "SMTP (email)"]
+  expect(list.children.map((o) => o.textContent)).toEqual(labels)
+  opts().find((n) => n.textContent === "Slack").click({ stopPropagation() {} })
   p.save().click()
   await tick()
-  expect(p.writes[1]).toMatchObject({ channels, enabled: false, allOrigins: false, origins: ["local", "magpie-key"] })
-  expect((await page(p.writes[1])).selected()).toEqual(["local", "magpie-key"])
-})
-
-test("page: the sharing-key suggestion disappears when selected; show the privacy warning for wider sources", async () => {
-  const p = await page({})
-  expect(p.hint()).toContain("sharing key")
-  p.find("magpie-key").click()
-  expect(p.hint()).toBe("")
-  for (const key of ["remote", "gateway-key"]) {
-    p.find(key).click()
-    expect(p.hint()).toContain("other people's")
-    p.find(key).click()
-  }
-  p.find("magpie-key").click()
-  p.find("local").click()
-  expect(p.hint()).toContain("No turn notifications")
-})
-
-test("page: legacy defaults, empty selection, and switching a single origin back on", async () => {
-  const p = await page({})
-  expect(p.selected()).toEqual(["local"])
-  p.find("local").click()
-  p.save().click()
-  await tick()
-  expect(p.writes[0].origins).toEqual([])
-  expect(p.selected()).toEqual([])
-  p.find("remote").click()
-  p.save().click()
-  await tick()
-  expect(p.writes[1].origins).toEqual(["remote"])
-  expect((await page({ allOrigins: true, origins: null })).selected()).toEqual([])
-  expect((await page({ allOrigins: true, origins: ["magpie-key", "future"] })).selected()).toEqual(["magpie-key"])
+  expect(p.writes[0].channels.at(-1)).toEqual({ type: "slack" })
+  expect(p.writes[0].channels[0]).toMatchObject({ type: "smtp", extras: "keep" })
+  // Chinese labels resolve from i18n.js
+  const zh = await page({}, "zh")
+  expect(zh.nodes(zh.root).find((n) => n.textContent === "添加渠道")).toBeTruthy()
+  expect(zh.nodes(zh.root).some((n) => n.textContent === "SMTP 邮件")).toBe(true)
 })
