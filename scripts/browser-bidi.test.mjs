@@ -110,7 +110,13 @@ function fakeBiDi({ sessionId = 'fake-session', contexts = [TWO[0]] } = {}) {
       if (found) { cursor = commands.indexOf(found) + 1; return Promise.resolve(found) }
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`no ${method ?? 'command'} reached the endpoint in ${ms}ms`)), ms)
-        waiting.push(cmd => { clearTimeout(timer); cursor = commands.indexOf(cmd) + 1; resolve(cmd) })
+        const waiter = cmd => {
+          // A waiter for one method must let other commands pass, or it would
+          // hand back the first command of any kind.
+          if (method && cmd.method !== method) { waiting.push(waiter); return }
+          clearTimeout(timer); cursor = commands.indexOf(cmd) + 1; resolve(cmd)
+        }
+        waiting.push(waiter)
       })
     },
     respond(id, result) { to(last(), { type: 'success', id, result }) },
@@ -575,6 +581,7 @@ test('a handler calling abort() sends network.failRequest', bidi, async t => {
 // with no pid, so stopTree never signals a real process, and the child's stderr
 // emits the loopback banner of the endpoint chosen for that spawn.
 const settle = promise => promise.then(value => ({ value }), error => ({ error }))
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 async function waitFor(check, message, ms = 2000) {
   const deadline = Date.now() + ms
@@ -610,17 +617,27 @@ function launchFixture(t, endpoints) {
   return { browser, profile, lockRoot, ...launchSeams(endpoints) }
 }
 
+// The readiness probe is the read-only script.evaluate carrying the expression '1'
+// with no awaitPromise (scripts/browser.mjs:547). A case that holds or pins what the
+// caller runs must still answer the probe, or page({match}) never hands a tab out.
+const isProbe = cmd => cmd.params?.expression === '1' && cmd.params?.awaitPromise === undefined
+const probeAnswer = () => ({ type: 'success', realm: 'realm-1', result: remoteValue(null) })
+
 test('contextDestroyed rejects an in-flight page command at once instead of waiting for the timeout', bidi, async t => {
   const fake = fakeBiDi({ contexts: TWO })
-  fake.hold('script.evaluate')
+  // The probe is answered so the tab is handed out; the caller's command is held.
+  fake.set('script.evaluate', cmd => { if (isProbe(cmd)) return probeAnswer() })
   t.after(() => fake.close())
   const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 2000 })
   try {
     const page = await handle.page()
+    assert.deepEqual(fake.methods(), ['browsingContext.getTree', 'script.evaluate'], 'page({match}) probes the tab it hands out')
     let outcome
-    const pending = page.evaluate('1')
+    const pending = page.evaluate('location.reload()')
     pending.then(value => { outcome = { value } }, error => { outcome = error })
-    await fake.next('script.evaluate')
+    await waitFor(() => fake.commands.length >= 3, 'the caller command reached the endpoint')
+    const cmd = fake.commands.at(-1)
+    assert.equal(isProbe(cmd), false, 'the held command is the caller command, not a probe')
     fake.emit('browsingContext.contextDestroyed', info({ context: page.targetId, url: 'https://example.com/a' }))
     // The status round trip returns after the event frame was delivered, long
     // before the 2s command timeout could fire.
@@ -630,28 +647,30 @@ test('contextDestroyed rejects an in-flight page command at once instead of wait
     assert.equal(outcome.error, 'no such frame', 'the tab error keeps the protocol name')
     assert.equal(outcome.name, 'Error', 'the rejection is not a TimeoutError')
     assert.equal(page.exited, true)
+    assert.equal(fake.methods().filter(m => m === 'script.evaluate').length, 2, 'the command is not resent: probe plus one caller')
   } finally { await handle.close() }
 })
 
 test('a no such frame reply maps to bidi_closed and the vanished page sends nothing more', bidi, async t => {
   const fake = fakeBiDi({ contexts: TWO })
+  fake.set('script.evaluate', cmd => {
+    if (isProbe(cmd)) return probeAnswer()
+    fake.fail(cmd.id, 'no such frame', 'No such frame')
+  })
+  fake.set('browsingContext.navigate', cmd => { fake.fail(cmd.id, 'no such frame', 'No such frame') })
   t.after(() => fake.close())
   const handle = await connectBiDi(fake.url, { session: 'existing' })
   try {
     assert.equal(fake.methods().includes('session.subscribe'), false, 'the connection never subscribed to contextDestroyed')
     const page = await handle.page()
-    fake.hold('script.evaluate')
-    const pending = page.evaluate('1')
-    const cmd = await fake.next('script.evaluate')
-    fake.fail(cmd.id, 'no such frame', 'No such frame')
-    await assert.rejects(pending, error => {
+    await assert.rejects(page.evaluate('location.reload()'), error => {
       assert.equal(error.code, 'bidi_closed', 'a vanished tab is reported as a closed tab')
       assert.equal(error.error, 'no such frame', 'the protocol error name is kept')
       return true
     })
     assert.equal(page.exited, true)
     const before = fake.commands.length
-    await assert.rejects(page.evaluate('2'), error => {
+    await assert.rejects(page.evaluate('document.title'), error => {
       assert.equal(error.code, 'bidi_closed')
       assert.equal(error.error, 'no such frame')
       return true
@@ -663,7 +682,6 @@ test('a no such frame reply maps to bidi_closed and the vanished page sends noth
     await page.close()
     await flush(handle)
     assert.deepEqual(fake.methods().slice(before), ['session.status'], 'only the flush crosses the wire after no such frame')
-    assert.equal(fake.methods().filter(m => m === 'script.evaluate').length, 1)
   } finally { await handle.close() }
 })
 
@@ -785,50 +803,222 @@ test('the handshake window bounds only session.new and leaves command timeouts a
   } finally { await handle.close() }
 })
 
-test('a discarded browsing context is resent until the tab is ready, and contextDestroyed during a retry is bidi_closed', bidi, async t => {
+// Firefox answers "discarded browsing context" for a tab with no document and for one
+// that lost its document with a command on the way; the answer never proves a command
+// did not run, so a real command is sent once and only the read-only newPage probe repeats.
+
+test('newPage probes a fresh tab until it answers, and the caller command after it is sent once', bidi, async t => {
   const fake = fakeBiDi({ contexts: TWO })
   t.after(() => fake.close())
-  let navigations = 0
-  fake.set('browsingContext.navigate', cmd => {
-    navigations += 1
-    // Firefox does this while the tab's document is still being attached, and the
-    // command never ran, so the client repeats it until the tab answers or it dies.
-    if (navigations <= 2) { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined }
-    return { navigation: 'nav-1', url: cmd.params.url }
+  let probes = 0
+  fake.set('script.evaluate', cmd => {
+    if (cmd.params?.expression === '1') {
+      probes += 1
+      if (probes <= 2) { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined }
+    }
+    return { type: 'success', realm: 'realm-1', result: remoteValue(null) }
+  })
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 2000 })
+  try {
+    const page = await handle.newPage()
+    assert.equal(page.targetId, 'tab-1')
+    assert.deepEqual(fake.methods(), ['browsingContext.create', 'script.evaluate', 'script.evaluate', 'script.evaluate'],
+      'the probe is sent after create, once per attempt: two discarded, one answered')
+    const probeCommands = fake.commands.filter(c => c.method === 'script.evaluate')
+    assert.ok(probeCommands.every(c => c.params?.expression === '1' && c.params?.target?.context === 'tab-1'),
+      'every probe is the read-only expression 1 aimed at the new tab')
+    assert.equal(new Set(probeCommands.map(c => c.id)).size, 3, 'each probe carries its own command id')
+    const afterNewPage = fake.commands.length
+    await page.goto('https://example.com/start')
+    const sent = fake.commands.slice(afterNewPage)
+    assert.deepEqual(sent.map(c => c.method), ['browsingContext.navigate'], 'the caller command after newPage is sent once')
+    assert.equal(sent[0].params.context, 'tab-1')
+    assert.equal(sent[0].params.url, 'https://example.com/start')
+  } finally { await handle.close() }
+})
+
+test('a caller command answered discarded browsing context is sent once and the error surfaces', bidi, async t => {
+  const fake = fakeBiDi({ contexts: TWO })
+  t.after(() => fake.close())
+  // The readiness probe is answered, so the tab is handed out; every command the caller
+  // runs then comes back discarded, which is the case that must not be repeated.
+  fake.set('script.evaluate', cmd => {
+    if (isProbe(cmd)) return probeAnswer()
+    fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded')
+  })
+  fake.set('browsingContext.navigate', cmd => { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined })
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 500 })
+  try {
+    const page = await handle.page()
+    const evaluated = await settle(page.evaluate('location.reload()'))
+    assert.equal(evaluated.error?.code, 'bidi_error', 'a discarded answer is a protocol error, not a timeout')
+    assert.equal(evaluated.error?.error, 'discarded browsing context', 'the protocol error name is kept as it came')
+    await delay(150)
+    await flush(handle)
+    const evaluatedSent = fake.commands.filter(c => c.method === 'script.evaluate' && !isProbe(c))
+    assert.equal(evaluatedSent.length, 1, 'evaluate is sent once and never repeated')
+    const navigated = await settle(page.goto('https://example.com/start'))
+    assert.equal(navigated.error?.code, 'page_navigate_failed', 'goto maps the discarded answer to a navigation failure')
+    assert.match(navigated.error?.message, /discarded/)
+    await delay(150)
+    await flush(handle)
+    assert.equal(fake.methods().filter(m => m === 'browsingContext.navigate').length, 1, 'goto is sent once and never repeated')
+    assert.equal(page.exited, false, 'a discarded answer alone does not mark the tab exited')
+  } finally { await handle.close() }
+})
+
+test('waitForURL keeps polling when a url read is answered discarded browsing context', bidi, async t => {
+  const fake = fakeBiDi({ contexts: TWO })
+  t.after(() => fake.close())
+  let reads = 0
+  fake.set('script.evaluate', cmd => {
+    if (isProbe(cmd)) return probeAnswer()
+    reads += 1
+    if (reads <= 2) { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined }
+    return { type: 'success', realm: 'realm-1', result: remoteValue('https://example.com/done') }
   })
   const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 2000 })
   try {
     const page = await handle.page()
-    const result = await settle(page.goto('https://example.com/start'))
-    assert.equal(result.error, undefined, `goto failed: ${result.error?.code ?? result.error?.message}`)
-    assert.equal(navigations, 3, 'a command discarded twice is sent exactly three times')
-    const sent = fake.commands.filter(c => c.method === 'browsingContext.navigate')
-    assert.equal(sent.length, 3)
-    assert.equal(new Set(sent.map(c => c.id)).size, 3, 'every attempt carries its own command id')
-    assert.deepEqual(sent[1].params, sent[0].params, 'a retry carries the same params')
-    assert.deepEqual(sent[2].params, sent[0].params)
-    // The document is attached now, so a further command goes out once.
-    const before = fake.commands.length
-    assert.equal(await page.evaluate('1'), null)
-    assert.deepEqual(fake.methods().slice(before), ['script.evaluate'], 'the retry loop is left behind')
+    const outcome = await settle(page.waitForURL(url => url.endsWith('/done'), { timeout: 3000 }))
+    assert.equal(outcome.error, undefined, `waitForURL failed: ${outcome.error?.code ?? outcome.error?.message}`)
+    assert.equal(outcome.value, 'https://example.com/done')
+    assert.equal(reads, 3, 'two discarded url reads are polled again until the url answers')
+    assert.equal(fake.methods().filter(m => m === 'script.evaluate').length, 4, 'one probe plus three url reads, no other command')
+    assert.equal(fake.methods().includes('browsingContext.navigate'), false)
   } finally { await handle.close() }
+})
 
-  // A tab destroyed while the retry waits must end as a closed tab, not as a protocol error.
-  const dying = fakeBiDi({ contexts: TWO })
-  t.after(() => dying.close())
-  dying.hold('browsingContext.navigate')
-  const other = await connectBiDi(dying.url, { session: 'existing', timeout: 2000 })
+test('page({match}) waits for the listed tab to answer the probe before handing it out', bidi, async t => {
+  const restoring = { context: 'restoring', url: 'https://restored.example/old' }
+  const fake = fakeBiDi({ contexts: [TWO[0], restoring] })
+  t.after(() => fake.close())
+  let probes = 0
+  fake.set('script.evaluate', cmd => {
+    if (cmd.params?.target?.context !== 'restoring') return probeAnswer()
+    probes += 1
+    if (probes <= 2) { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined }
+    return probeAnswer()
+  })
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 3000 })
   try {
-    const page = await other.page()
-    const goto = page.goto('https://example.com/start')
-    const cmd = await dying.next('browsingContext.navigate')
-    dying.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded')
-    dying.emit('browsingContext.contextDestroyed', info({ context: page.targetId, url: 'https://example.com/a' }))
-    const outcome = await settle(goto)
-    assert.equal(outcome.error?.code, 'bidi_closed', `expected bidi_closed, got ${outcome.error?.code ?? 'success'}`)
+    const page = await handle.page({ match: url => url.endsWith('/old') })
+    assert.equal(page.targetId, 'restoring')
+    assert.equal(probes, 3, 'a tab listed without a document is probed until it answers')
+    const toRestoring = fake.commands.filter(c => c.params?.target?.context === 'restoring')
+    assert.deepEqual(toRestoring.map(c => c.method), ['script.evaluate', 'script.evaluate', 'script.evaluate'],
+      'only the probe goes to the restoring tab while it waits')
+    assert.deepEqual(fake.commands.filter(c => c.method === 'browsingContext.navigate'), [])
+    // The next tab is handed out without re-probing a tab that already answered.
+    const before = fake.commands.length
+    const again = await handle.page({ match: url => url.endsWith('/old') })
+    assert.equal(again.targetId, 'restoring')
+    assert.deepEqual(fake.methods().slice(before), ['browsingContext.getTree', 'script.evaluate'], 'one probe for a fresh page() call')
+  } finally { await handle.close() }
+})
+
+test('page({match}) rejects with bidi_timeout when the tab it matched never gets a document', bidi, async t => {
+  const silent = { context: 'silent', url: 'https://silent.example/' }
+  const fake = fakeBiDi({ contexts: [silent] })
+  t.after(() => fake.close())
+  // The tab is listed, and every probe for it goes unanswered.
+  fake.set('script.evaluate', () => undefined)
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 3000 })
+  try {
+    const before = Date.now()
+    const outcome = await settle(handle.page({ match: url => url.includes('silent'), timeout: 400 }))
+    assert.equal(outcome.error?.code, 'bidi_timeout', `expected bidi_timeout, got ${outcome.error?.code ?? 'a page'}`)
+    const waited = Date.now() - before
+    assert.ok(waited >= 300 && waited < 1500, `the wait ran ${waited}ms against a 400ms deadline`)
+    const probes = fake.commands.filter(c => c.method === 'script.evaluate')
+    // An unanswered probe already spends the whole remaining deadline, so at least
+    // one is sent and none of them is anything but the read-only probe.
+    assert.ok(probes.length >= 1, 'the silent tab was probed')
+    assert.ok(probes.every(c => c.params?.target?.context === 'silent' && isProbe(c)), 'only the probe was ever sent to that tab')
+    assert.deepEqual(fake.commands.filter(c => c.params?.target?.context === 'silent').map(c => c.method),
+      probes.map(c => 'script.evaluate'), 'no other command reaches a tab without a document')
+    assert.equal(fake.methods().includes('browsingContext.close'), false, 'page({match}) does not close a tab it only declined to hand out')
+    const after = fake.commands.length
+    await flush(handle)
+    assert.deepEqual(fake.methods().slice(after), ['session.status'], 'giving up sends nothing but the flush')
+  } finally { await handle.close() }
+})
+
+test('newPage rejects with bidi_timeout when the probe is always discarded, and closes the tab once', bidi, async t => {
+  const fake = fakeBiDi()
+  t.after(() => fake.close())
+  fake.set('script.evaluate', cmd => { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined })
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 300 })
+  try {
+    const outcome = await settle(handle.newPage())
+    assert.equal(outcome.error?.code, 'bidi_timeout', `expected bidi_timeout, got ${outcome.error?.code ?? 'a page'}`)
+    assert.equal(outcome.error?.name, 'TimeoutError')
+    const probes = fake.commands.filter(c => c.method === 'script.evaluate')
+    assert.ok(probes.length >= 2, `the probe was repeated while the tab was discarded (${probes.length} times)`)
+    assert.ok(probes.every(c => isProbe(c) && c.params?.target?.context === 'tab-1'), 'only the read-only probe is repeated')
+    const closed = fake.commands.filter(c => c.method === 'browsingContext.close')
+    assert.deepEqual(closed.map(c => c.params), [{ context: 'tab-1' }], 'the tab that never got a document is closed once')
+    const after = fake.commands.length
+    await delay(120)
+    await flush(handle)
+    assert.deepEqual(fake.methods().slice(after), ['session.status'], 'nothing else is sent after newPage gives up')
+    assert.equal(fake.contexts.some(c => c.context === 'tab-1'), false, 'the abandoned tab is gone from the endpoint')
+  } finally { await handle.close() }
+})
+
+test('newPage rejects with bidi_timeout when the probe is never answered, and closes the tab once', bidi, async t => {
+  const fake = fakeBiDi()
+  t.after(() => fake.close())
+  // Silent endpoint: the probe gets no reply at all, so the first wait already
+  // runs out. The tab is not reachable, and it must not be left behind.
+  fake.hold('script.evaluate')
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 300 })
+  try {
+    const outcome = await settle(handle.newPage())
+    assert.equal(outcome.error?.code, 'bidi_timeout', `expected bidi_timeout, got ${outcome.error?.code ?? 'a page'}`)
+    assert.equal(fake.commands.filter(c => c.method === 'script.evaluate').length, 1, 'an unanswered probe is not repeated')
+    const closed = fake.commands.filter(c => c.method === 'browsingContext.close')
+    assert.deepEqual(closed.map(c => c.params), [{ context: 'tab-1' }], 'the unreachable tab is closed once')
+    const after = fake.commands.length
+    await delay(120)
+    await flush(handle)
+    assert.deepEqual(fake.methods().slice(after), ['session.status'], 'nothing else is sent after newPage gives up')
+  } finally { await handle.close() }
+})
+
+test('newPage returns the page on any other probe answer and passes bidi_closed through', bidi, async t => {
+  const other = fakeBiDi()
+  t.after(() => other.close())
+  other.set('script.evaluate', cmd => { other.fail(cmd.id, 'unknown command', 'Unknown command'); return undefined })
+  const one = await connectBiDi(other.url, { session: 'existing', timeout: 400 })
+  try {
+    const created = await settle(one.newPage())
+    assert.equal(created.error, undefined, `newPage failed: ${created.error?.code ?? created.error?.message}`)
+    assert.equal(created.value.targetId, 'tab-1', 'a non-discarded answer means the tab is reachable')
+    assert.equal(other.methods().filter(m => m === 'script.evaluate').length, 1, 'the wait ends at the first non-discarded answer')
+    assert.equal(other.methods().includes('browsingContext.close'), false, 'a tab that answered is not closed')
+  } finally { await one.close() }
+
+  // A tab destroyed while the probe waits ends as bidi_closed, and a tab that is
+  // already gone is not asked to close again.
+  const dying = fakeBiDi()
+  t.after(() => dying.close())
+  dying.hold('script.evaluate')
+  const two = await connectBiDi(dying.url, { session: 'existing', timeout: 2000 })
+  try {
+    const creating = settle(two.newPage())
+    const probe = await dying.next('script.evaluate')
+    assert.equal(probe.params?.expression, '1')
+    dying.emit('browsingContext.contextDestroyed', info({ context: probe.params.target.context, url: 'about:blank' }))
+    const outcome = await creating
+    assert.equal(outcome.error?.code, 'bidi_closed', `expected bidi_closed, got ${outcome.error?.code ?? 'a page'}`)
     assert.equal(outcome.error?.error, 'no such frame')
-    assert.equal(page.exited, true)
-  } finally { await other.close() }
+    assert.equal(dying.methods().includes('browsingContext.close'), false, 'a destroyed tab is not closed again')
+    const after = dying.commands.length
+    await delay(80)
+    await flush(two)
+    assert.deepEqual(dying.methods().slice(after), ['session.status'], 'the probe is not sent again after the tab is gone')
+  } finally { await two.close() }
 })
 
 // A BiDi tab carries the Chromium runtime's send and on. DevTools names are refused

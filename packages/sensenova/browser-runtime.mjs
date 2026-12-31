@@ -165,7 +165,7 @@ export function browserArgs({ browser, profile, transport = 'port', headless = f
     return ['--no-remote', '--new-instance', '--profile', resolve(profile), '--remote-debugging-port=0',
       ...(headless ? ['--headless'] : []), ...args, 'about:blank']
   }
-  if (!profile || !browser || !['port', 'pipe', 'none'].includes(transport)) throw new TypeError('Expected a browser, profile and transport (port, pipe, none or bidi)')
+  if (!profile || !browser || !['port', 'pipe', 'none'].includes(transport)) throw new TypeError('Expected a browser, profile and transport (port, pipe or none)')
   if (args.some(arg => /^--(?:user-data-dir|remote-debugging-)/.test(arg)) || url.startsWith('-')) throw new TypeError('Browser profile and transport must be set explicitly')
   // Chrome++ otherwise relaunches itself and loses the inherited debugging pipe (#1830).
   const portable = ['chrome++.ini', 'version.dll'].some(name => isFile(join(dirname(browser), name)))
@@ -355,7 +355,7 @@ export async function connectBiDi(endpoint, { session = 'new', capabilities = {}
     pages.delete(context)
     leaving.get(context)?.()
   })
-  events.once('close', () => pages.clear())
+  events.once('close', () => { pages.clear(); leaving.clear() })
   const connection = {
     protocol: 'bidi', sessionId, send,
     get exited() { return !!closing || socket.exited },
@@ -365,12 +365,26 @@ export async function connectBiDi(endpoint, { session = 'new', capabilities = {}
     },
     async pages() { return (await targets()).map(t => t.url) },
     async page({ match, timeout: wait = timeout } = {}) {
-      const target = await until(async () => (await targets()).find(t => !match || match(t.url)), wait, 'bidi')
-      return pageFor(target.context)
+      const deadline = Date.now() + wait
+      // A listed tab can still be without a document; only one that answers is handed out.
+      return until(async () => {
+        const target = (await targets()).find(t => !match || match(t.url))
+        if (!target) return undefined
+        try { return await pageFor(target.context).ready(deadline) }
+        catch (error) { if (error.code === 'bidi_timeout') return undefined; throw error }
+      }, wait, 'bidi')
     },
     async newPage({ userContext } = {}) {
       const { context } = await send('browsingContext.create', { type: 'tab', userContext })
-      return pageFor(context)
+      const page = pageFor(context)
+      try { return await page.ready() }
+      catch (error) {
+        // A tab that never got a document is of no use: put it away without a long wait and forget it.
+        if (error.code !== 'bidi_closed') await send('browsingContext.close', { context }, Math.min(1000, timeout)).catch(() => {})
+        pages.delete(context)
+        leaving.get(context)?.()
+        throw error
+      }
     },
     // After browser.close the process is already going away: only drop the socket, since session.end would wait for it.
     disconnect() { socket.close() },
@@ -483,21 +497,18 @@ function bidiPage(connection, context, pages, leaving, timeout) {
   const gone = new Promise((_, reject) => { reportGone = reject })
   gone.catch(() => {})
   leaving.set(context, () => { leaving.delete(context); reportGone(tabClosed()) })
-  const command = async (method, params) => {
+  // Every command is sent once. Firefox answers "discarded browsing context" both for a tab
+  // that has no document yet and for one that lost its document with the command on its way,
+  // so the answer never justifies a repeat: only ready() below, which runs nothing, is repeated.
+  const command = async (method, params, wait) => {
     if (exited()) throw tabClosed()
-    // Firefox answers a command for a tab whose document is not attached yet with
-    // "discarded browsing context". Nothing has run, so repeat it within the deadline.
-    const deadline = Date.now() + timeout
-    for (;;) {
-      try { return await Promise.race([connection.send(method, params, Math.max(1, deadline - Date.now())), gone]) }
-      catch (error) {
-        if (pages.get(context) !== page) throw tabClosed()
-        if (error.error === 'discarded browsing context' && Date.now() < deadline) { await sleep(50); continue }
-        if (error.error !== 'no such frame') throw error
-        leaving.delete(context)
-        pages.delete(context)
-        throw tabClosed()
-      }
+    try { return await Promise.race([connection.send(method, params, wait), gone]) }
+    catch (error) {
+      if (pages.get(context) !== page) throw tabClosed()
+      if (error.error !== 'no such frame') throw error
+      leaving.delete(context)
+      pages.delete(context)
+      throw tabClosed()
     }
   }
   const evaluate = async (expression, arg) => {
@@ -526,6 +537,25 @@ function bidiPage(connection, context, pages, leaving, timeout) {
         const where = params?.context ?? params?.source?.context
         if (where === undefined || where === context) listener(params)
       })
+    },
+    // Firefox lists a tab before it has a document, and until one attaches every command for
+    // it fails with "discarded browsing context". Wait for one with a probe that changes
+    // nothing, the one request the runtime repeats. Another answer means the tab can be
+    // reached and is left to its first real command.
+    async ready(deadline = Date.now() + timeout) {
+      for (;;) {
+        try { await command('script.evaluate', { target: { context }, expression: '1' }, Math.max(1, deadline - Date.now())) }
+        catch (error) {
+          if (error.code === 'bidi_closed') throw error
+          if (error.error === 'discarded browsing context') {
+            if (Date.now() < deadline) { await sleep(Math.min(50, deadline - Date.now())); continue }
+            throw timedOut('Tab did not get a document', 'bidi')
+          }
+          // A tab that answers nothing is not handed out; a refused probe is not its fault.
+          if (error.code === 'bidi_timeout' || error.code === 'bidi_unreachable') throw error
+        }
+        return page
+      }
     },
     async route(pattern, handler) {
       if (exited() || closing) throw fail('bidi_closed', 'Tab is closed')
@@ -560,9 +590,10 @@ function bidiPage(connection, context, pages, leaving, timeout) {
     },
     waitForURL(match, { timeout = 30000 } = {}) {
       return until(async () => {
-        const value = await url()
+        // Reading the URL changes nothing: a tab between two documents is only not there yet.
+        const value = await url().catch(error => { if (error.error === 'discarded browsing context') return undefined; throw error })
         if (exited()) throw fail('bidi_closed', 'Tab is closed')
-        if (match(value)) return value
+        if (value !== undefined && match(value)) return value
       }, timeout, 'bidi')
     },
     close() {
@@ -571,7 +602,7 @@ function bidiPage(connection, context, pages, leaving, timeout) {
         await route?.().catch(() => {})
         try { await command('browsingContext.close', { context }) }
         catch (error) { if (error.error !== 'no such frame') throw error }
-        if (!exited()) pages.delete(context)
+        if (!exited()) { pages.delete(context); leaving.delete(context) }
       })()
     },
   }

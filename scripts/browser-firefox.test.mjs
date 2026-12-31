@@ -53,6 +53,10 @@ async function syntheticSite(t) {
     } else if (req.url === '/isolated') {
       res.setHeader('Set-Cookie', 'isolated=only; HttpOnly; Path=/; Max-Age=600')
       res.end('<title>isolated</title>')
+    } else if (req.url === '/hop') {
+      // Same-origin jump fired by the page itself, so the document is swapped
+      // while the tab is still settling.
+      res.end('<title>hop</title><script>location.href = "/next";</script>')
     } else {
       res.statusCode = 404
       res.end('<title>missing</title>')
@@ -502,4 +506,50 @@ test('a failed Firefox launch is reported as Firefox, not with a Chromium diagno
   assert.doesNotMatch(error.message, /DISPLAY/, `message must not carry the Chromium display text: ${JSON.stringify(error.message)}`)
   // The refused launch gives the profile lock back and starts nothing.
   await (await lockProfile(profile, { root: lockRoot, timeout: 0 }))()
+})
+
+// A new tab is only handed back once a read-only probe answers, so the caller's
+// first real command is sent exactly once — repeating on "discarded browsing
+// context" would run a side effect twice.
+test('the first command on a freshly created tab runs exactly once', firefoxTest, async (t) => {
+  const base = await syntheticSite(t)
+  const dir = profileDir()
+  const profile = join(dir, 'profile'), lockRoot = join(dir, 'locks')
+  let handle
+  t.after(() => cleanup(dir, handle))
+  handle = await openBrowser({ browser: firefox, profile, transport: 'bidi', headless: true, url: `${base}/start`, lockRoot, timeout: 30000 })
+  try {
+    for (const round of [1, 2, 3]) {
+      const tab = await handle.newPage()
+      assert.equal(await tab.evaluate('window.__bidiSide = (window.__bidiSide ?? 0) + 1'), 1, `round ${round}: the first command ran more than once`)
+      assert.equal(await tab.evaluate('window.__bidiSide'), 1, `round ${round}: the side effect repeated`)
+      await tab.close()
+      assert.equal(tab.exited, true)
+    }
+  } finally { await handle?.close().catch(() => {}) }
+})
+
+// A page that jumps to another same-origin document while it is still settling
+// must not fail the polling reader: waitForURL treats "discarded browsing
+// context" as "not there yet" and returns the committed URL.
+test('waitForURL polls through a same-origin hop fired by the page itself', { ...firefoxTest, timeout: 120000 }, async (t) => {
+  const base = await syntheticSite(t)
+  const hop = `${base}/hop`, landed = `${base}/next`
+  const dir = profileDir()
+  const profile = join(dir, 'profile'), lockRoot = join(dir, 'locks')
+  let handle
+  t.after(() => cleanup(dir, handle))
+  handle = await openBrowser({ browser: firefox, profile, transport: 'bidi', headless: true, url: `${base}/start`, lockRoot, timeout: 30000 })
+  try {
+    for (const round of [1, 2, 3]) {
+      const tab = await handle.newPage()
+      // Poll while the navigation that swaps the document is still in flight.
+      const waiting = tab.waitForURL(url => url === landed, { timeout: 20000 })
+      await tab.goto(hop)
+      const value = await waiting
+      assert.equal(value, landed, `round ${round}: waitForURL did not settle on the hopped document`)
+      assert.equal(await tab.evaluate('document.title'), 'next', `round ${round}: the hopped document is not the committed one`)
+      await tab.close()
+    }
+  } finally { await handle?.close().catch(() => {}) }
 })
