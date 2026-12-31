@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { processExists } from './proc.mjs'
 
 const fail = (code, message) => Object.assign(new Error(message), { code })
-const timedOut = (message) => Object.assign(fail('cdp_timeout', message), { name: 'TimeoutError' })
+const timedOut = (message, protocol = 'cdp') => Object.assign(fail(`${protocol}_timeout`, message), { name: 'TimeoutError' })
 const isFile = (file) => { try { return statSync(file).isFile() } catch { return false } }
 
 // Edge on Windows may relaunch itself through its compatibility layer
@@ -205,13 +205,15 @@ export async function lockProfile(profile, { timeout = 0, root = join(process.en
   }
 }
 
-function client(write, disconnect, timeout) {
-  const pending = new Map()
+function client(write, disconnect, timeout, protocol = 'cdp') {
+  const pending = new Map(), sessions = new Map()
+  const bidi = protocol === 'bidi'
+  const closedError = () => fail(`${protocol}_closed`, `${bidi ? 'WebDriver BiDi' : 'DevTools'} connection closed`)
   let nextId = 0, closed = false
   function close() {
     if (closed) return
     closed = true
-    for (const finish of pending.values()) finish(fail('cdp_closed', 'DevTools connection closed'))
+    for (const finish of pending.values()) finish(closedError())
     for (const events of sessions.values()) events.emit('close')
     sessions.clear()
     disconnect()
@@ -219,8 +221,17 @@ function client(write, disconnect, timeout) {
   function receive(raw) {
     let message
     try { message = JSON.parse(raw) } catch { return }
+    if (!message || closed) return
     const finish = pending.get(message.id)
-    if (finish) {
+    if (bidi) {
+      // BiDi events belong to the connection, not to a CDP target session.
+      if (message.type === 'event' && typeof message.method === 'string' && message.method.includes('.')) {
+        sessions.get(null)?.emit(message.method, message.params)
+      } else if (finish) {
+        if (message.type === 'success' && message.result && typeof message.result === 'object') finish(null, message.result)
+        else finish(Object.assign(fail('bidi_error', message.message || message.error || 'Invalid BiDi response'), { error: message.error }))
+      }
+    } else if (finish) {
       if (message.error) finish(fail('cdp_error', message.error.message))
       else finish(null, message.result ?? {})
     } else if (message.method === 'Target.detachedFromTarget') {
@@ -231,13 +242,12 @@ function client(write, disconnect, timeout) {
       sessions.get(message.sessionId)?.emit(message.method, message.params)
     }
   }
-  const sessions = new Map()
   function subscribe(sessionId, events) { sessions.set(sessionId, events) }
   function send(method, params = {}, sessionId, wait = timeout) {
-    if (closed) return Promise.reject(fail('cdp_closed', 'DevTools connection closed'))
+    if (closed) return Promise.reject(closedError())
     const id = ++nextId
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => finish(timedOut(`${method} timed out`)), wait)
+      const timer = setTimeout(() => finish(timedOut(`${method} timed out`, protocol)), wait)
       function finish(error, value) {
         pending.delete(id)
         clearTimeout(timer)
@@ -268,23 +278,147 @@ function pipeClient(child, timeout) {
   return cdp
 }
 
-async function socketClient(url, timeout) {
+async function socketClient(url, timeout, protocol = 'cdp') {
+  const name = protocol === 'bidi' ? 'WebDriver BiDi' : 'DevTools'
   const ws = new WebSocket(url.href)
-  const cdp = client(text => ws.send(text), () => ws.close(), timeout)
+  const connection = client(text => ws.send(text), () => ws.close(), timeout, protocol)
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(timedOut('DevTools connection timed out'))
-      cdp.close()
+      reject(timedOut(`${name} connection timed out`, protocol))
+      connection.close()
     }, timeout)
     ws.onopen = () => { clearTimeout(timer); resolve() }
-    ws.onmessage = event => cdp.receive(String(event.data))
+    ws.onmessage = event => connection.receive(String(event.data))
     ws.onerror = ws.onclose = () => {
       clearTimeout(timer)
-      reject(fail('cdp_unreachable', 'Cannot connect to DevTools'))
-      cdp.close()
+      reject(fail(`${protocol}_unreachable`, `Cannot connect to ${name}`))
+      connection.close()
     }
   })
-  return cdp
+  return connection
+}
+
+// A WebDriver-negotiated webSocketUrl already owns a session. In that case
+// neither create another session nor end the driver's session on disconnect.
+export async function connectBiDi(endpoint, { session = 'new', capabilities = {}, timeout = 15000 } = {}) {
+  const url = URL.canParse(endpoint) && new URL(endpoint)
+  if (!url || url.username || url.password || url.hash || !['ws:', 'wss:'].includes(url.protocol))
+    throw fail('bidi_unreachable', 'Expected a WS(S) WebDriver BiDi endpoint without credentials')
+  if (!['new', 'existing'].includes(session)) throw new TypeError('Expected a new or existing BiDi session')
+  const socket = await socketClient(url, timeout, 'bidi')
+  const events = new EventEmitter()
+  socket.subscribe(null, events)
+  let closing, sessionId
+  try {
+    if (session === 'new') {
+      const result = await socket.send('session.new', { capabilities })
+      sessionId = result.sessionId
+      if (!sessionId) throw fail('bidi_error', 'WebDriver returned no session')
+    }
+  } catch (error) {
+    socket.close()
+    throw error
+  }
+  const send = (method, params) => closing
+    ? Promise.reject(fail('bidi_closed', 'BiDi session is closing')) : socket.send(method, params)
+  const targets = async () => (await send('browsingContext.getTree', { maxDepth: 0 })).contexts
+  const pages = new Map()
+  const pageFor = context => {
+    if (!pages.has(context)) pages.set(context, bidiPage(connection, context, pages))
+    return pages.get(context)
+  }
+  events.on('browsingContext.contextDestroyed', ({ context }) => pages.delete(context))
+  events.once('close', () => pages.clear())
+  const connection = {
+    protocol: 'bidi', sessionId, send,
+    get exited() { return !!closing || socket.exited },
+    on(method, listener) {
+      events.on(method, listener)
+      return () => events.off(method, listener)
+    },
+    async pages() { return (await targets()).map(t => t.url) },
+    async page({ match, timeout: wait = timeout } = {}) {
+      const target = await until(async () => (await targets()).find(t => !match || match(t.url)), wait, 'bidi')
+      return pageFor(target.context)
+    },
+    async newPage() {
+      const { context } = await send('browsingContext.create', { type: 'tab' })
+      return pageFor(context)
+    },
+    close() {
+      return closing ??= (async () => {
+        try {
+          if (sessionId && !socket.exited) await socket.send('session.end', {}, undefined, Math.min(1500, timeout))
+        } finally { socket.close() }
+      })()
+    },
+  }
+  return connection
+}
+
+// Decode script.RemoteValue, not the enclosing script.EvaluateResult. Never
+// mistake an exception, a handle or a truncated/cyclic object for a JS value.
+function bidiValue({ type, value }) {
+  switch (type) {
+    case 'undefined': return undefined
+    case 'null': return null
+    case 'boolean': case 'string': return value
+    case 'number': return Number(value)
+    case 'bigint': return BigInt(value)
+    case 'array': if (Array.isArray(value)) return value.map(bidiValue); break
+    case 'object': if (Array.isArray(value)) return Object.fromEntries(value.map(([key, item]) => [key, bidiValue(item)])); break
+  }
+  throw fail('page_evaluate_failed', `Unsupported or incomplete BiDi value: ${type}`)
+}
+
+function bidiPage(connection, context, pages) {
+  if (!context) throw fail('bidi_error', 'WebDriver returned no browsing context')
+  let closing
+  const exited = () => connection.exited || pages.get(context) !== page
+  const send = async (method, params) => {
+    if (exited()) throw fail('bidi_closed', 'Tab is closed')
+    try { return await connection.send(method, params) }
+    catch (error) {
+      if (error.error === 'no such frame' && !exited()) pages.delete(context)
+      throw error
+    }
+  }
+  const evaluate = async (expression, arg) => {
+    const result = await send('script.evaluate', {
+      target: { context }, expression: pageExpression(expression, arg), awaitPromise: true,
+    })
+    if (result.type !== 'success') throw fail('page_evaluate_failed', result.exceptionDetails?.text ?? 'Page evaluation failed')
+    return bidiValue(result.result)
+  }
+  // Read the committed document, not the pending URL of a navigation.
+  const url = async () => exited() ? '' : evaluate('location.href')
+  const page = {
+    targetId: context, evaluate, url,
+    get exited() { return exited() },
+    async goto(url) {
+      try { await send('browsingContext.navigate', { context, url, wait: 'interactive' }) }
+      catch (error) {
+        if (error.code !== 'bidi_error') throw error
+        throw fail('page_navigate_failed', error.message)
+      }
+    },
+    waitForURL(match, { timeout = 30000 } = {}) {
+      return until(async () => {
+        const value = await url()
+        if (exited()) throw fail('bidi_closed', 'Tab is closed')
+        if (match(value)) return value
+      }, timeout, 'bidi')
+    },
+    close() {
+      return closing ??= (async () => {
+        if (exited()) return
+        try { await send('browsingContext.close', { context }) }
+        catch (error) { if (error.error !== 'no such frame') throw error }
+        if (!exited()) pages.delete(context)
+      })()
+    },
+  }
+  return page
 }
 
 export async function connectCDP(endpoint, { timeout = 15000 } = {}) {
@@ -318,14 +452,19 @@ async function evaluateIn(send, expression) {
 
 const noCDP = () => fail('browser_capability', 'This browser window has no debugging connection')
 
-async function until(read, timeout) {
+async function until(read, timeout, protocol = 'cdp') {
   const deadline = Date.now() + timeout
   for (;;) {
     const value = await read()
     if (value !== undefined) return value
-    if (Date.now() >= deadline) throw timedOut('Timed out waiting for a browser page')
+    if (Date.now() >= deadline) throw timedOut('Timed out waiting for a browser page', protocol)
     await sleep(Math.min(50, deadline - Date.now()))
   }
+}
+
+function pageExpression(expression, arg) {
+  return typeof expression === 'function'
+    ? `(${expression})(${arg === undefined ? 'undefined' : JSON.stringify(arg)})` : expression
 }
 
 function pageActions(send, exited) {
@@ -338,8 +477,7 @@ function pageActions(send, exited) {
   return {
     send, url,
     evaluate(expression, arg) {
-      return evaluateIn(send, typeof expression === 'function'
-        ? `(${expression})(${arg === undefined ? 'undefined' : JSON.stringify(arg)})` : expression)
+      return evaluateIn(send, pageExpression(expression, arg))
     },
     async goto(target) {
       const { errorText } = await send('Page.navigate', { url: target })
