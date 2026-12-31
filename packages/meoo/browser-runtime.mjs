@@ -49,7 +49,16 @@ export function windowsBrowserPath(command) {
   return win32.isAbsolute(path) && /^(chrome|msedge|chromium|brave|thorium)\.exe$/i.test(win32.basename(path)) ? path : undefined
 }
 
-export function browserCandidatePaths({ platform = process.platform, env = process.env } = {}) {
+export function browserCandidatePaths({ platform = process.platform, env = process.env, transport } = {}) {
+  // Firefox exposes BiDi directly. A Chromium WebDriver endpoint is not a
+  // browser executable; pass its negotiated URL to connectBiDi instead.
+  if (transport === 'bidi') {
+    if (platform === 'win32') return [env.PROGRAMFILES || env.ProgramFiles, env['PROGRAMFILES(X86)'] || env['ProgramFiles(x86)'], env.LOCALAPPDATA]
+      .filter(Boolean).map(root => win32.join(root, 'Mozilla Firefox', 'firefox.exe'))
+    if (platform === 'darwin') return ['/Applications', ...(env.HOME ? [posix.join(env.HOME, 'Applications')] : [])]
+      .map(root => posix.join(root, 'Firefox.app/Contents/MacOS/firefox'))
+    return ['/usr/bin/firefox', '/usr/bin/firefox-esr', '/opt/firefox/firefox', '/snap/bin/firefox']
+  }
   if (platform === 'win32') {
     const roots = [env.PROGRAMFILES || env.ProgramFiles, env['PROGRAMFILES(X86)'] || env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter(Boolean)
     const paths = ['Google/Chrome/Application/chrome.exe', 'Microsoft/Edge/Application/msedge.exe', 'BraveSoftware/Brave-Browser/Application/brave.exe']
@@ -66,18 +75,26 @@ export function browserCandidatePaths({ platform = process.platform, env = proce
     '/usr/bin/microsoft-edge', '/snap/bin/chromium', '/opt/google/chrome/chrome', '/usr/bin/brave-browser', '/usr/bin/brave', '/opt/brave.com/brave/brave', '/usr/bin/thorium-browser']
 }
 
-export function browserCandidates({ explicit, preferred, edgeFirst = false, platform = process.platform, env = process.env, exists = isFile, defaultBrowser } = {}) {
+export function browserCandidates({ explicit, preferred, transport, edgeFirst = false, platform = process.platform, env = process.env, exists = isFile, defaultBrowser } = {}) {
   const path = platform === 'win32' ? win32 : posix
   if (explicit) {
     const file = explicit.trim().replace(/^"(.*)"$/, '$1')
     if (!file) return []
     const one = path.resolve(/^~[\\/]/.test(file) ? path.join(env.HOME || env.USERPROFILE || homedir(), file.slice(2)) : file)
     if (exists(one)) return [one]
+    if (transport === 'bidi') {
+      const names = platform === 'win32' ? ['firefox.exe'] : ['firefox', 'firefox-esr', 'Contents/MacOS/firefox']
+      return names.map(name => path.join(one, name)).filter(exists)
+    }
     const names = platform === 'win32' ? ['chrome.exe', 'msedge.exe', 'chromium.exe', 'brave.exe', 'thorium.exe'] : ['chrome', 'chromium', 'google-chrome', 'msedge', 'brave', 'thorium', 'thorium-browser', 'chrome.exe', 'msedge.exe', 'chromium.exe']
     if (/\.app$/i.test(one)) names.unshift(path.join('Contents', 'MacOS', path.basename(one).slice(0, -4)))
     return names.map(name => path.join(one, name)).filter(exists)
   }
-  const paths = browserCandidatePaths({ platform, env })
+  const paths = browserCandidatePaths({ platform, env, transport })
+  if (transport === 'bidi') {
+    if (preferred) paths.unshift(...browserCandidates({ explicit: preferred, transport, platform, env, exists }))
+    return [...new Set(paths)].filter(exists)
+  }
   // defaultBrowser is the test seam for Windows default-browser discovery;
   // absent that, keep #2462's real registry probe (only in the real process
   // environment, so unit tests never read the host registry).
@@ -377,9 +394,80 @@ function bidiValue({ type, value }) {
   throw fail('page_evaluate_failed', `Unsupported or incomplete BiDi value: ${type}`)
 }
 
+// BiDi URL patterns are not CDP globs. Restrict the intercept to this tab,
+// then match the '*' patterns used by the runtime's consumers locally.
+function matchesRoute(pattern, url) {
+  const parts = pattern.split('*')
+  if (parts.length === 1) return url === pattern
+  const start = parts.shift(), end = parts.pop()
+  if (!url.startsWith(start) || !url.endsWith(end)) return false
+  let offset = start.length
+  for (const part of parts) {
+    const index = url.indexOf(part, offset)
+    if (index < 0) return false
+    offset = index + part.length
+  }
+  return offset <= url.length - end.length
+}
+
+async function bidiRoute(connection, context, pattern, handler) {
+  const event = 'network.beforeRequestSent', contexts = [context]
+  const { subscription } = await connection.send('session.subscribe', { events: [event], contexts })
+  const unsubscribe = () => connection.send('session.unsubscribe', { subscriptions: [subscription] })
+  let intercept, stopping
+  // Requests the endpoint reports blocked before it answers addIntercept.
+  const early = new Set()
+  async function paused(params) {
+    const { request, url, method } = params.request
+    const resume = () => connection.send('network.continueRequest', { request })
+    if (!matchesRoute(pattern, url)) return resume()
+    let response
+    const once = action => response ??= action()
+    const abort = () => connection.send('network.failRequest', { request })
+    try {
+      await handler({
+        url: () => url, method: () => method,
+        abort: () => once(abort), continue: () => once(resume),
+        fulfill: ({ body, contentType = 'text/html; charset=utf-8' }) => once(() => connection.send('network.provideResponse', {
+          request, statusCode: 200,
+          headers: [{ name: 'content-type', value: { type: 'string', value: contentType } }],
+          body: { type: 'base64', value: Buffer.from(body).toString('base64') },
+        })),
+      })
+    } finally {
+      // A missing answer or unsupported provideResponse must not reach the origin.
+      if (!response) await abort()
+      else await response.catch(abort)
+    }
+  }
+  const take = params => {
+    if (!params.isBlocked || !params.intercepts?.includes(intercept)) return
+    early.delete(params)
+    paused(params).catch(() => {})
+  }
+  const off = connection.on(event, params => intercept === undefined ? early.add(params) : take(params))
+  try {
+    const result = await connection.send('network.addIntercept', { phases: ['beforeRequestSent'], contexts })
+    intercept = result.intercept
+    for (const params of early) take(params)
+  } catch (error) {
+    off()
+    early.clear()
+    await unsubscribe().catch(() => {})
+    throw error
+  }
+  return () => stopping ??= (async () => {
+    try { await connection.send('network.removeIntercept', { intercept }) }
+    finally {
+      off()
+      await unsubscribe().catch(() => {})
+    }
+  })()
+}
+
 function bidiPage(connection, context, pages) {
   if (!context) throw fail('bidi_error', 'WebDriver returned no browsing context')
-  let closing
+  let closing, route
   const exited = () => connection.exited || pages.get(context) !== page
   const send = async (method, params) => {
     if (exited()) throw fail('bidi_closed', 'Tab is closed')
@@ -401,6 +489,30 @@ function bidiPage(connection, context, pages) {
   const page = {
     targetId: context, evaluate, url,
     get exited() { return exited() },
+    async route(pattern, handler) {
+      if (exited() || closing) throw fail('bidi_closed', 'Tab is closed')
+      // A borrowed driver's session can outlive our socket. A remaining
+      // interception would then block requests without a client to answer.
+      if (!connection.sessionId) throw fail('browser_capability', 'Routing requires an owned BiDi session')
+      if (route) throw fail('browser_busy', 'A request route is already active')
+      if (typeof pattern !== 'string' || typeof handler !== 'function') throw new TypeError('Expected a URL pattern and handler')
+      const active = bidiRoute(connection, context, pattern, handler)
+      route = stop
+      const destroyed = connection.on('browsingContext.contextDestroyed', event => {
+        if (event.context === context) stop().catch(() => {})
+      })
+      async function stop() {
+        if (route !== stop) return
+        try { await (await active)() }
+        finally {
+          destroyed()
+          if (route === stop) route = undefined
+        }
+      }
+      try { await active }
+      catch (error) { destroyed(); route = undefined; throw error }
+      return stop
+    },
     async goto(url) {
       try { await send('browsingContext.navigate', { context, url, wait: 'interactive' }) }
       catch (error) {
@@ -418,6 +530,7 @@ function bidiPage(connection, context, pages) {
     close() {
       return closing ??= (async () => {
         if (exited()) return
+        await route?.().catch(() => {})
         try { await send('browsingContext.close', { context }) }
         catch (error) { if (error.error !== 'no such frame') throw error }
         if (!exited()) pages.delete(context)
@@ -664,6 +777,7 @@ async function bidiCookies(connection, userContext) {
 }
 
 export async function openBrowser({ browser, profile, transport = 'port', headless = false, url = 'about:blank', args = [], timeout = 30000, lockTimeout = 0, lockRoot, spawnProcess = spawn, env }) {
+  if (transport === 'bidi' && browser === undefined) browser = browserCandidates({ transport, env })[0]
   const engine = transport === 'bidi' ? 'Firefox' : 'Chromium'
   if (!browser) throw fail('browser_missing', `No ${engine} executable configured`)
   if (!isFile(browser)) throw fail('browser_launch_failed', `${engine} executable not found`)

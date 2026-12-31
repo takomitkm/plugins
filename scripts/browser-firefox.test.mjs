@@ -8,7 +8,7 @@
 //  - launch: no BiDi handshake, wrong protocol, missing child, real profile used
 //  - page: selection, evaluate decoding and errors, navigation, close/exited,
 //    timeouts, closed-tab calls, protocol error names
-//  - cookies: default partition unnormalized (value object, expires in ms) or
+//  - cookies: default partition unnormalized (value object, expires in seconds) or
 //    mixed with isolated partitions
 //  - isolation: contexts sharing jars, keepContext/reuse, only the owner
 //    disposes on close, explicit removal, fallback to the default partition for
@@ -16,6 +16,9 @@
 //  - close: owned process left alive, lock leaked, profile not reusable
 //  - override: caller args overriding the profile or debugging port, or
 //    harmless args being refused
+//  - route: fulfilled and aborted requests never reach the origin, continued
+//    ones do, an unanswered or throwing handler blocks, releasing restores the
+//    origin, other tabs stay unaffected, a second route on one tab is refused
 import { strict as assert } from 'node:assert'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -301,5 +304,96 @@ test('launch arguments cannot override the dedicated profile or debugging port',
     assert.equal(handle.exited, false)
     const page = await handle.page({ timeout: 15000 })
     assert.equal(typeof (await page.url()), 'string')
+  } finally { await handle?.close().catch(() => {}) }
+})
+
+// Adapted from the Chromium route case (scripts/browser.test.mjs:380-403) to
+// native BiDi: network.addIntercept / provideResponse / continueRequest /
+// failRequest. The origin request counter is the isolation oracle: a fulfilled
+// or blocked request must never appear there.
+test('a BiDi route answers and blocks requests without reaching the origin, and releases them afterwards', firefoxTest, async (t) => {
+  const hits = { total: 0, callback: 0, public: 0 }
+  const server = createServer((req, res) => {
+    hits.total++
+    if (req.url === '/callback') hits.callback++
+    if (req.url === '/public') hits.public++
+    res.setHeader('Connection', 'close')
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+    res.end('origin')
+  })
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+  t.after(() => new Promise(resolve => { server.closeAllConnections?.(); server.close(() => resolve()) }))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const dir = profileDir()
+  const profile = join(dir, 'profile'), lockRoot = join(dir, 'locks')
+  let handle
+  t.after(() => cleanup(dir, handle))
+  handle = await openBrowser({ browser: firefox, profile, transport: 'bidi', headless: true, url: `${base}/start`, lockRoot, timeout: 30000 })
+  try {
+    const page = await handle.page({ match: url => url === `${base}/start`, timeout: 15000 })
+    const other = await handle.newPage()
+    await other.goto(`${base}/start`)
+    await other.waitForURL(url => url === `${base}/start`, { timeout: 15000 })
+    const read = (tab, path) => tab.evaluate(target => fetch(target).then(response => response.text(), () => 'blocked'), path)
+    // Origin traffic is judged by deltas around each group of reads, so an
+    // unrelated navigation of either tab cannot mask a leak.
+    let before = hits.total
+
+    // Fulfil answers from the handler, continue reaches the origin, an
+    // unanswered request and a throwing handler both block, and none of the
+    // three blocked shapes ever reaches the server.
+    let threw = false
+    const off = await page.route(`${base}/*`, request => {
+      if (request.url() === `${base}/callback`) return request.fulfill({ body: 'handled', contentType: 'text/plain' })
+      if (request.url() === `${base}/public`) return request.continue()
+      if (request.url() === `${base}/broken`) { threw = true; throw new Error('handler failed on purpose') }
+    })
+    before = hits.total
+    assert.equal(await read(page, '/callback'), 'handled')
+    assert.equal(hits.callback, 0, 'a fulfilled request reached the origin')
+    assert.equal(await read(page, '/public'), 'origin')
+    assert.equal(hits.public, 1, 'a continued request did not reach the origin')
+    assert.equal(await read(page, '/private'), 'blocked')
+    assert.equal(await read(page, '/broken'), 'blocked')
+    assert.equal(threw, true, 'the throwing handler never ran')
+    assert.equal(hits.total - before, 1, 'only the continued request may reach the origin')
+
+    // Interception is scoped to the routed tab: the other page is unaffected.
+    before = hits.total
+    assert.equal(await read(other, '/callback'), 'origin')
+    assert.equal(hits.callback, 1, 'the other tab must still reach the origin')
+    assert.equal(hits.total - before, 1, 'the unrouted tab made extra requests')
+
+    // A second route on the same page is refused, and the first one stays valid.
+    before = hits.total
+    await assert.rejects(page.route(`${base}/*`, () => {}), { code: 'browser_busy' })
+    assert.equal(await read(page, '/callback'), 'handled')
+    assert.equal(hits.total - before, 0, 'the refused route let a request through')
+
+    // Releasing restores the origin for every path.
+    await off()
+    before = hits.total
+    assert.equal(await read(page, '/callback'), 'origin')
+    assert.equal(await read(page, '/private'), 'origin')
+    assert.equal(hits.total - before, 2, 'released requests did not reach the origin')
+
+    // Routing can be registered again once released.
+    const again = await page.route(`${base}/callback`, request => request.fulfill({ body: 'again', contentType: 'text/plain' }))
+    before = hits.total
+    assert.equal(await read(page, '/callback'), 'again')
+    assert.equal(await read(page, '/public'), 'origin')
+    assert.equal(hits.total - before, 1, 'the narrowed route intercepted beyond its pattern')
+    await again()
+
+    // Closing a tab drops its interception, so the surviving tab is never blocked.
+    const held = await handle.newPage()
+    await held.goto(`${base}/start`)
+    await held.waitForURL(url => url === `${base}/start`, { timeout: 15000 })
+    await held.route(`${base}/*`, () => {})
+    await held.close()
+    assert.equal(held.exited, true)
+    before = hits.total
+    assert.equal(await read(page, '/callback'), 'origin')
+    assert.equal(hits.total - before, 1, 'a closed tab kept its interception alive')
   } finally { await handle?.close().catch(() => {}) }
 })

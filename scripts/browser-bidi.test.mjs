@@ -418,3 +418,143 @@ test('a contextDestroyed event from the endpoint marks the page exited', bidi, a
   await assert.rejects(page.evaluate('1'), { code: 'bidi_closed' })
   await handle.close()
 })
+
+// Routing over BiDi: one subscription and one tab-scoped intercept per route.
+// Events that arrive while network.addIntercept is still unanswered must not be
+// lost, and every exit path removes the intercept and the subscription.
+
+const requestEvent = ({ request, url, method = 'GET', isBlocked = true, intercepts = ['i1'] }) => ({
+  context: 'tab-a', isBlocked, intercepts,
+  request: { request, url, method }, timestamp: 1, navigation: null, redirectCount: 0,
+})
+
+test('a request blocked before network.addIntercept is answered is replayed and routed by intercept id', bidi, async t => {
+  const fake = fakeBiDi()
+  fake.set('session.subscribe', () => ({ subscription: 'sub-1' }))
+  fake.hold('network.addIntercept')
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url)
+  try {
+    const page = await handle.page()
+    const seen = []
+    const routing = page.route('https://example.com/app/*', params => {
+      seen.push([params.url(), params.method()])
+      params.fulfill({ body: 'routed' })
+    })
+    await fake.next('session.subscribe')
+    const add = await fake.next('network.addIntercept')
+    // These arrive while addIntercept is still pending; the last two are
+    // addressed to another intercept or unblocked and must stay untouched.
+    fake.emit('network.beforeRequestSent', requestEvent({ request: 'req-skip', url: 'https://example.com/other.js' }))
+    fake.emit('network.beforeRequestSent', requestEvent({ request: 'req-hit', url: 'https://example.com/app/main.js' }))
+    fake.emit('network.beforeRequestSent', requestEvent({ request: 'req-other', url: 'https://example.com/app/main.js', intercepts: ['i-other'] }))
+    fake.emit('network.beforeRequestSent', requestEvent({ request: 'req-open', url: 'https://example.com/app/main.js', isBlocked: false }))
+    fake.respond(add.id, { intercept: 'i1' })
+    const stop = await routing
+    await flush(handle)
+    assert.deepEqual(add.params, { phases: ['beforeRequestSent'], contexts: ['tab-a'] })
+    const subscribe = fake.commands.find(c => c.method === 'session.subscribe')
+    assert.deepEqual(subscribe.params, { events: ['network.beforeRequestSent'], contexts: ['tab-a'] })
+    assert.ok(fake.commands.indexOf(subscribe) < fake.commands.indexOf(add), 'subscribe before intercept')
+    const continued = fake.commands.filter(c => c.method === 'network.continueRequest')
+    assert.deepEqual(continued.map(c => c.params.request), ['req-skip'], 'only the unmatched blocked request continues')
+    const provided = fake.commands.filter(c => c.method === 'network.provideResponse')
+    assert.equal(provided.length, 1, 'the matched request is fulfilled')
+    assert.equal(provided[0].params.request, 'req-hit')
+    assert.equal(provided[0].params.statusCode, 200)
+    assert.deepEqual(provided[0].params.headers, [{ name: 'content-type', value: { type: 'string', value: 'text/html; charset=utf-8' } }])
+    assert.equal(Buffer.from(provided[0].params.body.value, 'base64').toString(), 'routed')
+    assert.equal(fake.methods().includes('network.failRequest'), false)
+    const answered = fake.commands.filter(c => ['network.continueRequest', 'network.provideResponse', 'network.failRequest'].includes(c.method)).map(c => c.params.request)
+    assert.deepEqual(answered.sort(), ['req-hit', 'req-skip'], 'events for another intercept or an unblocked request are not answered')
+    assert.deepEqual(seen, [['https://example.com/app/main.js', 'GET']])
+    await stop()
+  } finally { await handle.close() }
+})
+
+test('a borrowed BiDi session cannot route and sends no subscribe or intercept', bidi, async t => {
+  const fake = fakeBiDi()
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url, { session: 'existing' })
+  try {
+    const page = await handle.page()
+    const before = fake.commands.length
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(page.route('https://example.com/*', () => {}), error => {
+        assert.equal(error.code, 'browser_capability')
+        return true
+      })
+    }
+    await flush(handle)
+    assert.deepEqual(fake.methods().slice(before), ['session.status'], 'a refused route sends nothing but the flush')
+    assert.equal(fake.methods().includes('session.subscribe'), false)
+    assert.equal(fake.methods().includes('network.addIntercept'), false)
+  } finally { await handle.close() }
+})
+
+test('contextDestroyed during a route removes the intercept and unsubscribes', bidi, async t => {
+  const fake = fakeBiDi()
+  fake.set('session.subscribe', () => ({ subscription: 'sub-1' }))
+  fake.set('network.addIntercept', () => ({ intercept: 'i1' }))
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url)
+  try {
+    const page = await handle.page()
+    await page.route('https://example.com/*', () => {})
+    fake.emit('browsingContext.contextDestroyed', info({ context: page.targetId, url: 'https://example.com/a' }))
+    const remove = await fake.next('network.removeIntercept')
+    assert.equal(remove.method, 'network.removeIntercept')
+    assert.deepEqual(remove.params, { intercept: 'i1' })
+    const unsubscribe = await fake.next('session.unsubscribe')
+    assert.equal(unsubscribe.method, 'session.unsubscribe')
+    assert.deepEqual(unsubscribe.params, { subscriptions: ['sub-1'] })
+    assert.equal(page.exited, true, 'the destroyed tab is marked exited')
+  } finally { await handle.close() }
+})
+
+test('stop is idempotent and a second route on the same page is browser_busy', bidi, async t => {
+  const fake = fakeBiDi()
+  fake.set('session.subscribe', () => ({ subscription: 'sub-1' }))
+  fake.set('network.addIntercept', () => ({ intercept: 'i1' }))
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url)
+  try {
+    const page = await handle.page()
+    const stop = await page.route('https://example.com/*', () => {})
+    const beforeBusy = fake.commands.length
+    await assert.rejects(page.route('https://example.com/other/*', () => {}), { code: 'browser_busy' })
+    await flush(handle)
+    assert.deepEqual(fake.methods().slice(beforeBusy), ['session.status'], 'a rejected route sends no subscribe or intercept')
+    await Promise.all([stop(), stop()])
+    await stop()
+    await flush(handle)
+    assert.equal(fake.methods().filter(m => m === 'network.removeIntercept').length, 1, 'stop removes the intercept once')
+    assert.equal(fake.methods().filter(m => m === 'session.unsubscribe').length, 1, 'stop unsubscribes once')
+  } finally { await handle.close() }
+})
+
+test('a handler calling abort() sends network.failRequest', bidi, async t => {
+  const fake = fakeBiDi()
+  fake.set('session.subscribe', () => ({ subscription: 'sub-1' }))
+  fake.set('network.addIntercept', () => ({ intercept: 'i1' }))
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url)
+  try {
+    const page = await handle.page()
+    const seen = []
+    const stop = await page.route('https://example.com/app/*', params => {
+      seen.push([params.url(), params.method()])
+      params.abort()
+    })
+    fake.emit('network.beforeRequestSent', requestEvent({ request: 'req-abort', url: 'https://example.com/app/blocked', method: 'POST' }))
+    const failed = await fake.next('network.failRequest')
+    assert.equal(failed.method, 'network.failRequest')
+    assert.deepEqual(failed.params, { request: 'req-abort' })
+    await flush(handle)
+    assert.equal(fake.methods().filter(m => m === 'network.failRequest').length, 1)
+    assert.equal(fake.methods().includes('network.continueRequest'), false)
+    assert.equal(fake.methods().includes('network.provideResponse'), false)
+    assert.deepEqual(seen, [['https://example.com/app/blocked', 'POST']])
+    await stop()
+  } finally { await handle.close() }
+})
