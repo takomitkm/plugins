@@ -222,3 +222,34 @@ test('the shipped copy finds Firefox itself when no browser is configured', disc
     dispose(dir)
   }
 })
+
+// Aligned with the Chromium side: a tab from the shipped copy answers a DevTools
+// name with a capability refusal instead of a TypeError or "unknown command", and
+// passes a BiDi name through to the session.
+test('the shipped copy refuses DevTools names on a tab and keeps BiDi ones', real, async t => {
+  const url = await syntheticSite(t)
+  const dir = mkdtempSync(join(tmpdir(), 'browser-bidi-consumer-'))
+  let handle
+  try {
+    handle = await openBrowser({ browser: firefox, profile: join(dir, 'profile'), lockRoot: join(dir, 'locks'),
+      transport: 'bidi', headless: true, url, timeout: 60000 })
+    const page = await handle.page()
+    await assert.rejects(page.send('Network.getCookies'), error => {
+      assert.equal(error.code, 'browser_capability', 'send refuses a DevTools command')
+      return true
+    })
+    assert.throws(() => page.on('Network.requestWillBeSent', () => {}), { code: 'browser_capability' },
+      'on refuses a DevTools event, synchronously')
+    assert.ok(await page.send('session.status'), 'a BiDi name reaches the session')
+    const off = page.on('browsingContext.load', () => {})
+    assert.equal(typeof off, 'function', 'on is a local listener and returns a cancel')
+    off()
+    const { forced } = await handle.close()
+    assert.equal(forced, false)
+    handle = undefined
+  } finally {
+    await handle?.close().catch(() => {})
+    await reap(handle)
+    dispose(dir)
+  }
+})

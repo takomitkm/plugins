@@ -477,11 +477,13 @@ function bidiPage(connection, context, pages, leaving, timeout) {
   const exited = () => connection.exited || pages.get(context) !== page
   // BiDi answers a command for a vanished tab with "no such frame": report the tab, not the protocol.
   const tabClosed = () => Object.assign(fail('bidi_closed', 'Tab is closed'), { error: 'no such frame' })
+  // DevTools names start with an uppercase domain (Network.getCookies); BiDi's are lowercase.
+  const devTools = method => /^[A-Z]/.test(String(method))
   let reportGone
   const gone = new Promise((_, reject) => { reportGone = reject })
   gone.catch(() => {})
   leaving.set(context, () => { leaving.delete(context); reportGone(tabClosed()) })
-  const send = async (method, params) => {
+  const command = async (method, params) => {
     if (exited()) throw tabClosed()
     // Firefox answers a command for a tab whose document is not attached yet with
     // "discarded browsing context". Nothing has run, so repeat it within the deadline.
@@ -499,7 +501,7 @@ function bidiPage(connection, context, pages, leaving, timeout) {
     }
   }
   const evaluate = async (expression, arg) => {
-    const result = await send('script.evaluate', {
+    const result = await command('script.evaluate', {
       target: { context }, expression: pageExpression(expression, arg), awaitPromise: true,
     })
     if (result.type !== 'success') throw fail('page_evaluate_failed', result.exceptionDetails?.text ?? 'Page evaluation failed')
@@ -510,6 +512,21 @@ function bidiPage(connection, context, pages, leaving, timeout) {
   const page = {
     targetId: context, evaluate, url,
     get exited() { return exited() },
+    // The Chromium runtime's tabs have send and on; a consumer ported from it gets a
+    // clear refusal for DevTools names, not a TypeError or an "unknown command".
+    async send(method, params = {}) {
+      if (devTools(method)) throw fail('browser_capability', `${method} is a DevTools command; this tab speaks WebDriver BiDi`)
+      return command(method, params)
+    },
+    on(method, listener) {
+      if (devTools(method)) throw fail('browser_capability', `${method} is a DevTools event; this tab speaks WebDriver BiDi`)
+      // BiDi events arrive once subscribed (session.subscribe) and reach the whole
+      // connection; only this tab's are passed on.
+      return connection.on(method, params => {
+        const where = params?.context ?? params?.source?.context
+        if (where === undefined || where === context) listener(params)
+      })
+    },
     async route(pattern, handler) {
       if (exited() || closing) throw fail('bidi_closed', 'Tab is closed')
       // A borrowed driver's session can outlive our socket. A remaining
@@ -535,7 +552,7 @@ function bidiPage(connection, context, pages, leaving, timeout) {
       return stop
     },
     async goto(url) {
-      try { await send('browsingContext.navigate', { context, url, wait: 'interactive' }) }
+      try { await command('browsingContext.navigate', { context, url, wait: 'interactive' }) }
       catch (error) {
         if (error.code !== 'bidi_error') throw error
         throw fail('page_navigate_failed', error.message)
@@ -552,7 +569,7 @@ function bidiPage(connection, context, pages, leaving, timeout) {
       return closing ??= (async () => {
         if (exited()) return
         await route?.().catch(() => {})
-        try { await send('browsingContext.close', { context }) }
+        try { await command('browsingContext.close', { context }) }
         catch (error) { if (error.error !== 'no such frame') throw error }
         if (!exited()) pages.delete(context)
       })()
@@ -834,7 +851,10 @@ export async function openBrowser({ browser, profile, transport = 'port', headle
   if (transport === 'pipe') stdio.push('pipe', 'pipe')
   const start = () => {
     child = spawnProcess(browser, command, { stdio, detached: process.platform !== 'win32', env })
-    child.stderr?.on('data', chunk => {
+    // These are Chromium's startup failures; a Firefox launch must not be blamed for them,
+    // but its stderr still has to be drained once the endpoint banner has been read.
+    if (transport === 'bidi') child.stderr?.on('data', () => {})
+    else child.stderr?.on('data', chunk => {
       if (/No usable sandbox|Failed to move to new namespace|Running as root without --no-sandbox/i.test(chunk)) startupError = 'Chromium 无法启用沙箱，请检查用户命名空间设置。'
       if (/Missing X server|cannot open display/i.test(chunk)) startupError = 'Chromium 无法连接显示服务，请检查 DISPLAY。'
     })

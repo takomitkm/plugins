@@ -5,7 +5,10 @@
 // Every test owns a throwaway profile and lock root under os.tmpdir(), serves
 // only a loopback synthetic site and closes the browser it started. Failure
 // families covered here:
-//  - launch: no BiDi handshake, wrong protocol, missing child, real profile used
+//  - launch: no BiDi handshake, wrong protocol, missing child, real profile used,
+//    the stderr pipe stays drained after the endpoint banner was read
+//  - launch wording: a failed Firefox launch names Firefox and never inherits
+//    Chromium's sandbox/display diagnosis (fake spawn, no browser started)
 //  - launch tab: the launch URL opens in a tab of its own, never the startup
 //    about:blank tab, and a relaunch of the same profile keeps that contract
 //  - page: selection, evaluate decoding and errors, navigation, close/exited,
@@ -28,6 +31,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
+import { EventEmitter } from 'node:events'
 import { lockProfile, openBrowser, openIsolatedTab } from './browser.mjs'
 import { processExists } from './proc.mjs'
 
@@ -104,6 +108,9 @@ test('a real Firefox launches over BiDi with a dedicated profile and serves page
     assert.equal(handle.protocol, 'bidi')
     assert.ok(handle.child && Number.isInteger(handle.child.pid) && handle.child.pid > 0, 'the launched Firefox is handle.child')
     assert.equal(handle.exited, false)
+    // The endpoint banner is read once and its listener dropped; draining the
+    // stderr pipe afterwards is a standing responsibility of the runtime.
+    assert.equal(handle.child.stderr.readableFlowing, true, 'the Firefox stderr pipe must stay drained')
     // The launch must point Firefox at the throwaway profile, never a real one.
     if (Array.isArray(handle.child.spawnargs)) {
       assert.ok(handle.child.spawnargs.some(arg => arg === profile || (String(arg).startsWith('-') && String(arg).includes(profile))),
@@ -463,4 +470,36 @@ test('a tab closed elsewhere rejects an in-flight waitForURL with bidi_closed', 
   assert.ok(!(await handle.pages()).includes(`${base}/isolated`), 'closed tab still listed')
   await handle.close()
   assert.equal(handle.exited, true)
+})
+
+// Chromium's startup diagnostics must not be blamed on a failed Firefox
+// launch: no browser is started here — the seam child prints "Missing X server"
+// on stderr and exits, so this case runs without a real Firefox.
+test('a failed Firefox launch is reported as Firefox, not with a Chromium diagnosis', { timeout: 30000 }, async (t) => {
+  const dir = profileDir()
+  const profile = join(dir, 'profile'), lockRoot = join(dir, 'locks')
+  t.after(() => cleanup(dir))
+  const spawnProcess = () => {
+    const stderr = new EventEmitter()
+    const child = Object.assign(new EventEmitter(), {
+      exitCode: null, signalCode: null, stdio: [], kill: () => true, stderr,
+    })
+    queueMicrotask(() => {
+      stderr.emit('data', 'Error: Missing X server or $DISPLAY\n')
+      child.emit('exit', 1)
+    })
+    return child
+  }
+  const error = await openBrowser({
+    browser: firefox || process.execPath, profile, transport: 'bidi', headless: true,
+    url: 'about:blank', lockRoot, spawnProcess, timeout: 30000,
+  }).then(() => undefined, caught => caught)
+  assert.ok(error, 'a launch whose child exits without an endpoint was not refused')
+  assert.equal(error.code, 'browser_launch_failed')
+  // The wording is checked by machine-decidable features only.
+  assert.match(error.message, /Firefox/, `message must name Firefox: ${JSON.stringify(error.message)}`)
+  assert.doesNotMatch(error.message, /Chromium/i, `message must not blame Chromium: ${JSON.stringify(error.message)}`)
+  assert.doesNotMatch(error.message, /DISPLAY/, `message must not carry the Chromium display text: ${JSON.stringify(error.message)}`)
+  // The refused launch gives the profile lock back and starts nothing.
+  await (await lockProfile(profile, { root: lockRoot, timeout: 0 }))()
 })

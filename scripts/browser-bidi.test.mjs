@@ -18,7 +18,7 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { connectBiDi, openBrowser } from './browser.mjs'
+import { connectBiDi, openBrowser, openIsolatedTab } from './browser.mjs'
 
 const bidi = typeof Bun === 'undefined' ? { skip: 'the fake BiDi endpoint needs Bun.serve' } : {}
 
@@ -54,11 +54,16 @@ function fakeBiDi({ sessionId = 'fake-session', contexts = [TWO[0]] } = {}) {
   const answers = {
     'session.new': () => ({ sessionId, capabilities: { alwaysMatch: {} } }),
     'session.status': () => ({ ready: true, message: '' }),
-    'browsingContext.getTree': () => ({ contexts: world.contexts.map(info) }),
-    'browsingContext.create': () => {
+    'browsingContext.getTree': cmd => {
+      const root = cmd.params?.root
+      const found = root ? world.contexts.filter(c => c.context === root) : world.contexts
+      return { contexts: found.map(info) }
+    },
+    'browsingContext.create': cmd => {
       const context = `tab-${++seq}`
-      world.contexts.push({ context, url: 'about:blank', userContext: 'default', clientWindow: 'win-1' })
-      return { context, userContext: 'default' }
+      const userContext = cmd.params?.userContext ?? 'default'
+      world.contexts.push({ context, url: 'about:blank', userContext, clientWindow: 'win-1' })
+      return { context, userContext }
     },
     'browsingContext.navigate': cmd => {
       const here = inContext(cmd)
@@ -688,6 +693,11 @@ test('a launch navigates its own new tab, page() returns it, and page({match}) s
     await flush(handle)
     assert.equal(home.exited, true)
     assert.equal((await handle.page()).targetId, 'restored', 'after the launch tab exits page() searches the tree again')
+    // BiDi stderr is a pipe. firefoxEndpoint drops its own banner reader once the
+    // endpoint is read, so a launch must leave a drain behind or a chatty Firefox
+    // can block on a full pipe. Structural: the reader is there, not its effect.
+    assert.equal(handle.child, spawns[0].child)
+    assert.ok(handle.child.stderr.listenerCount('data') >= 1, 'the launched Firefox stderr is still being drained')
   } finally { await handle.close() }
 })
 
@@ -775,13 +785,15 @@ test('the handshake window bounds only session.new and leaves command timeouts a
   } finally { await handle.close() }
 })
 
-test('a discarded browsing context is resent once, and contextDestroyed during the retry is bidi_closed', bidi, async t => {
+test('a discarded browsing context is resent until the tab is ready, and contextDestroyed during a retry is bidi_closed', bidi, async t => {
   const fake = fakeBiDi({ contexts: TWO })
   t.after(() => fake.close())
   let navigations = 0
   fake.set('browsingContext.navigate', cmd => {
     navigations += 1
-    if (navigations === 1) { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined }
+    // Firefox does this while the tab's document is still being attached, and the
+    // command never ran, so the client repeats it until the tab answers or it dies.
+    if (navigations <= 2) { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined }
     return { navigation: 'nav-1', url: cmd.params.url }
   })
   const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 2000 })
@@ -789,11 +801,16 @@ test('a discarded browsing context is resent once, and contextDestroyed during t
     const page = await handle.page()
     const result = await settle(page.goto('https://example.com/start'))
     assert.equal(result.error, undefined, `goto failed: ${result.error?.code ?? result.error?.message}`)
-    assert.equal(navigations, 2, 'the discarded command is sent exactly twice')
+    assert.equal(navigations, 3, 'a command discarded twice is sent exactly three times')
     const sent = fake.commands.filter(c => c.method === 'browsingContext.navigate')
-    assert.equal(sent.length, 2)
-    assert.notEqual(sent[1].id, sent[0].id, 'the retry is a new command id')
-    assert.deepEqual(sent[1].params, sent[0].params, 'the retry carries the same params')
+    assert.equal(sent.length, 3)
+    assert.equal(new Set(sent.map(c => c.id)).size, 3, 'every attempt carries its own command id')
+    assert.deepEqual(sent[1].params, sent[0].params, 'a retry carries the same params')
+    assert.deepEqual(sent[2].params, sent[0].params)
+    // The document is attached now, so a further command goes out once.
+    const before = fake.commands.length
+    assert.equal(await page.evaluate('1'), null)
+    assert.deepEqual(fake.methods().slice(before), ['script.evaluate'], 'the retry loop is left behind')
   } finally { await handle.close() }
 
   // A tab destroyed while the retry waits must end as a closed tab, not as a protocol error.
@@ -812,4 +829,71 @@ test('a discarded browsing context is resent once, and contextDestroyed during t
     assert.equal(outcome.error?.error, 'no such frame')
     assert.equal(page.exited, true)
   } finally { await other.close() }
+})
+
+// A BiDi tab carries the Chromium runtime's send and on. DevTools names are refused
+// before anything crosses the wire; BiDi names go out unchanged; events reach this
+// tab only, though a session-level event with no context field is passed on.
+async function tabApiContract(fake, handle, tab, context, label) {
+  assert.equal(typeof tab.send, 'function', `${label}: send is there`)
+  assert.equal(typeof tab.on, 'function', `${label}: on is there`)
+  const other = context === 'tab-a' ? 'tab-b' : 'tab-a'
+  const before = fake.commands.length
+  await assert.rejects(tab.send('Network.getCookies'), error => {
+    assert.equal(error.code, 'browser_capability', `${label}: a DevTools command name is refused`)
+    assert.match(error.message, /DevTools/)
+    return true
+  })
+  assert.throws(() => tab.on('Page.javascriptDialogOpening', () => {}), error => {
+    assert.equal(error.code, 'browser_capability', `${label}: a DevTools event name throws, not TypeErrors`)
+    assert.match(error.message, /DevTools/)
+    return true
+  })
+  await flush(handle)
+  assert.deepEqual(fake.methods().slice(before), ['session.status'], `${label}: a refused name sends nothing but the flush`)
+
+  const params = { target: { context }, expression: '1', awaitPromise: true }
+  const result = await tab.send('script.evaluate', params)
+  const sent = fake.commands.at(-1)
+  assert.equal(sent.method, 'script.evaluate', `${label}: a BiDi command crosses under its own name`)
+  assert.deepEqual(sent.params, params, `${label}: the params are sent as given`)
+  assert.equal(result.type, 'success', `${label}: the BiDi result comes back`)
+
+  const seen = []
+  const off = tab.on('browsingContext.navigationStarted', event => seen.push(event.url))
+  assert.equal(typeof off, 'function', `${label}: on hands back a way to stop listening`)
+  await handle.send('session.subscribe', { events: ['browsingContext.navigationStarted'], contexts: [context] })
+  fake.emit('browsingContext.navigationStarted', { context, url: 'this-tab' })
+  fake.emit('browsingContext.navigationStarted', { context: other, url: 'another-tab' })
+  fake.emit('browsingContext.navigationStarted', { source: { context }, url: 'this-tab-sourced' })
+  fake.emit('browsingContext.navigationStarted', { source: { context: other }, url: 'another-tab-sourced' })
+  fake.emit('browsingContext.navigationStarted', { url: 'session-level' })
+  await flush(handle)
+  assert.deepEqual(seen, ['this-tab', 'this-tab-sourced', 'session-level'], `${label}: only this tab's events, plus context-free ones`)
+  off()
+  fake.emit('browsingContext.navigationStarted', { context, url: 'after-unsubscribe' })
+  await flush(handle)
+  assert.equal(seen.length, 3, `${label}: the returned function stops listening`)
+}
+
+test('a BiDi page and an isolated tab send BiDi commands, refuse DevTools names, and listen per tab', bidi, async t => {
+  const fake = fakeBiDi({ contexts: TWO })
+  fake.set('browser.createUserContext', () => ({ userContext: 'iso-1' }))
+  fake.set('browser.getUserContexts', () => ({ userContexts: [{ userContext: 'iso-1' }] }))
+  fake.set('browser.removeUserContext', () => ({}))
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url)
+  try {
+    const page = await handle.page()
+    assert.equal(page.targetId, 'tab-a')
+    await tabApiContract(fake, handle, page, page.targetId, 'page')
+
+    const tab = await openIsolatedTab(handle, { url: 'https://iso.example/', createContext: true })
+    assert.equal(tab.browserContextId, 'iso-1', 'the isolated tab got its own user context')
+    assert.equal(tab.targetId, 'tab-1', 'and its own browsing context')
+    assert.notEqual(tab.targetId, page.targetId, 'isolation never reuses the default tab')
+    await tabApiContract(fake, handle, tab, tab.targetId, 'isolated tab')
+    await tab.close()
+    assert.ok(fake.methods().includes('browser.removeUserContext'), 'closing removes the user context')
+  } finally { await handle.close() }
 })
