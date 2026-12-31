@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { processExists } from './proc.mjs'
 
 const fail = (code, message) => Object.assign(new Error(message), { code })
-const timedOut = (message, protocol = 'cdp') => Object.assign(fail(`${protocol}_timeout`, message), { name: 'TimeoutError' })
+const timedOut = (message, protocol) => Object.assign(fail(`${protocol}_timeout`, message), { name: 'TimeoutError' })
 const isFile = (file) => { try { return statSync(file).isFile() } catch { return false } }
 
 // Edge on Windows may relaunch itself through its compatibility layer
@@ -228,7 +228,7 @@ export async function lockProfile(profile, { timeout = 0, root = join(process.en
   }
 }
 
-function client(write, disconnect, timeout, protocol = 'cdp') {
+function client(write, disconnect, timeout, protocol) {
   const pending = new Map(), sessions = new Map()
   const bidi = protocol === 'bidi'
   const closedError = () => fail(`${protocol}_closed`, `${bidi ? 'WebDriver BiDi' : 'DevTools'} connection closed`)
@@ -286,7 +286,7 @@ function client(write, disconnect, timeout, protocol = 'cdp') {
 
 function pipeClient(child, timeout) {
   const [, , , input, output] = child.stdio
-  const cdp = client(text => input.write(text + '\0'), () => { input.destroy(); output.destroy() }, timeout)
+  const cdp = client(text => input.write(text + '\0'), () => { input.destroy(); output.destroy() }, timeout, 'cdp')
   let buffer = ''
   output.setEncoding('utf8')
   output.on('data', chunk => {
@@ -301,7 +301,7 @@ function pipeClient(child, timeout) {
   return cdp
 }
 
-async function socketClient(url, timeout, protocol = 'cdp') {
+async function socketClient(url, timeout, protocol) {
   const name = protocol === 'bidi' ? 'WebDriver BiDi' : 'DevTools'
   const ws = new WebSocket(url.href)
   const connection = client(text => ws.send(text), () => ws.close(), timeout, protocol)
@@ -323,7 +323,7 @@ async function socketClient(url, timeout, protocol = 'cdp') {
 
 // A WebDriver-negotiated webSocketUrl already owns a session. In that case
 // neither create another session nor end the driver's session on disconnect.
-export async function connectBiDi(endpoint, { session = 'new', capabilities = {}, timeout = 15000 } = {}) {
+export async function connectBiDi(endpoint, { session = 'new', capabilities = {}, timeout = 15000, handshake = timeout } = {}) {
   const url = URL.canParse(endpoint) && new URL(endpoint)
   if (!url || url.username || url.password || url.hash || !['ws:', 'wss:'].includes(url.protocol))
     throw fail('bidi_unreachable', 'Expected a WS(S) WebDriver BiDi endpoint without credentials')
@@ -334,7 +334,7 @@ export async function connectBiDi(endpoint, { session = 'new', capabilities = {}
   let closing, sessionId
   try {
     if (session === 'new') {
-      const result = await socket.send('session.new', { capabilities })
+      const result = await socket.send('session.new', { capabilities }, undefined, handshake)
       sessionId = result.sessionId
       if (!sessionId) throw fail('bidi_error', 'WebDriver returned no session')
     }
@@ -345,12 +345,16 @@ export async function connectBiDi(endpoint, { session = 'new', capabilities = {}
   const send = (method, params, wait = timeout) => closing
     ? Promise.reject(fail('bidi_closed', 'BiDi session is closing')) : socket.send(method, params, undefined, wait)
   const targets = async () => (await send('browsingContext.getTree', { maxDepth: 0 })).contexts
-  const pages = new Map()
+  // leaving holds, per open tab, the callback that fails its in-flight commands once the tab is destroyed.
+  const pages = new Map(), leaving = new Map()
   const pageFor = context => {
-    if (!pages.has(context)) pages.set(context, bidiPage(connection, context, pages))
+    if (!pages.has(context)) pages.set(context, bidiPage(connection, context, pages, leaving, timeout))
     return pages.get(context)
   }
-  events.on('browsingContext.contextDestroyed', ({ context }) => pages.delete(context))
+  events.on('browsingContext.contextDestroyed', ({ context }) => {
+    pages.delete(context)
+    leaving.get(context)?.()
+  })
   events.once('close', () => pages.clear())
   const connection = {
     protocol: 'bidi', sessionId, send,
@@ -368,6 +372,8 @@ export async function connectBiDi(endpoint, { session = 'new', capabilities = {}
       const { context } = await send('browsingContext.create', { type: 'tab', userContext })
       return pageFor(context)
     },
+    // After browser.close the process is already going away: only drop the socket, since session.end would wait for it.
+    disconnect() { socket.close() },
     close() {
       return closing ??= (async () => {
         try {
@@ -465,16 +471,31 @@ async function bidiRoute(connection, context, pattern, handler) {
   })()
 }
 
-function bidiPage(connection, context, pages) {
+function bidiPage(connection, context, pages, leaving, timeout) {
   if (!context) throw fail('bidi_error', 'WebDriver returned no browsing context')
   let closing, route
   const exited = () => connection.exited || pages.get(context) !== page
+  // BiDi answers a command for a vanished tab with "no such frame": report the tab, not the protocol.
+  const tabClosed = () => Object.assign(fail('bidi_closed', 'Tab is closed'), { error: 'no such frame' })
+  let reportGone
+  const gone = new Promise((_, reject) => { reportGone = reject })
+  gone.catch(() => {})
+  leaving.set(context, () => { leaving.delete(context); reportGone(tabClosed()) })
   const send = async (method, params) => {
-    if (exited()) throw fail('bidi_closed', 'Tab is closed')
-    try { return await connection.send(method, params) }
-    catch (error) {
-      if (error.error === 'no such frame' && !exited()) pages.delete(context)
-      throw error
+    if (exited()) throw tabClosed()
+    // Firefox answers a command for a tab whose document is not attached yet with
+    // "discarded browsing context". Nothing has run, so repeat it within the deadline.
+    const deadline = Date.now() + timeout
+    for (;;) {
+      try { return await Promise.race([connection.send(method, params, Math.max(1, deadline - Date.now())), gone]) }
+      catch (error) {
+        if (pages.get(context) !== page) throw tabClosed()
+        if (error.error === 'discarded browsing context' && Date.now() < deadline) { await sleep(50); continue }
+        if (error.error !== 'no such frame') throw error
+        leaving.delete(context)
+        pages.delete(context)
+        throw tabClosed()
+      }
     }
   }
   const evaluate = async (expression, arg) => {
@@ -544,7 +565,7 @@ export async function connectCDP(endpoint, { timeout = 15000 } = {}) {
   const url = URL.canParse(endpoint) && new URL(endpoint)
   if (!url || url.username || url.password || !['ws:', 'wss:', 'http:', 'https:'].includes(url.protocol))
     throw fail('cdp_unreachable', 'Expected an HTTP(S) or WS(S) browser endpoint without credentials')
-  if (url.protocol.startsWith('ws')) return socketClient(url, timeout)
+  if (url.protocol.startsWith('ws')) return socketClient(url, timeout, 'cdp')
   const discovery = new URL('/json/version', url)
   discovery.search = url.search
   try {
@@ -557,10 +578,10 @@ export async function connectCDP(endpoint, { timeout = 15000 } = {}) {
     url.pathname = socket.pathname
     if (!url.search) url.search = socket.search
   } catch (error) {
-    if (error.name === 'TimeoutError') throw timedOut('DevTools discovery timed out')
+    if (error.name === 'TimeoutError') throw timedOut('DevTools discovery timed out', 'cdp')
     throw fail('cdp_unreachable', 'Cannot read DevTools /json/version')
   }
-  return socketClient(url, timeout)
+  return socketClient(url, timeout, 'cdp')
 }
 
 async function evaluateIn(send, expression) {
@@ -571,7 +592,7 @@ async function evaluateIn(send, expression) {
 
 const noCDP = () => fail('browser_capability', 'This browser window has no debugging connection')
 
-async function until(read, timeout, protocol = 'cdp') {
+async function until(read, timeout, protocol) {
   const deadline = Date.now() + timeout
   for (;;) {
     const value = await read()
@@ -607,7 +628,7 @@ function pageActions(send, exited) {
         const value = await url()
         if (exited()) throw fail('cdp_closed', 'Tab is closed')
         if (match(value)) return value
-      }, timeout)
+      }, timeout, 'cdp')
     },
   }
 }
@@ -690,13 +711,13 @@ async function portClient(file, child, timeout) {
     const text = await readFile(file, 'utf8').catch(error => { if (!PORT_NOT_YET.has(error.code)) throw error })
     const [port, path] = text?.trim().split(/\r?\n/) ?? []
     if (/^\d+$/.test(port) && /^\/devtools\/browser\/[\w-]+$/.test(path))
-      return socketClient(new URL(`ws://127.0.0.1:${port}${path}`), timeout)
+      return socketClient(new URL(`ws://127.0.0.1:${port}${path}`), timeout, 'cdp')
     await sleep(50)
   }
-  throw timedOut('Chromium did not publish a debugging port')
+  throw timedOut('Chromium did not publish a debugging port', 'cdp')
 }
 
-async function stopTree(child, done, cdp, transport) {
+async function stopTree(child, done, link, transport) {
   if (!child.pid) return false
   const wait = async ms => {
     let timer
@@ -710,15 +731,15 @@ async function stopTree(child, done, cdp, transport) {
   if (interrupt) {
     // Stopping the network process alongside Chrome can lose the sign-in cookies before they reach disk.
     child.kill('SIGINT')
-    cdp?.close()
+    link?.close()
     if (await wait(5000)) return false
-  } else if (cdp && !cdp.exited) {
+  } else if (link && !link.exited) {
     if (transport === 'bidi') {
-      await cdp.send('browser.close', {}, 1500).catch(() => {})
-      await cdp.close().catch(() => {})
+      await link.send('browser.close', {}, 1500).catch(() => {})
+      link.disconnect()
     } else {
-      await cdp.send('Browser.close', {}, undefined, 1500).catch(() => {})
-      cdp.close()
+      await link.send('Browser.close', {}, undefined, 1500).catch(() => {})
+      link.close()
     }
     if (await wait(3000)) return false
   }
@@ -735,7 +756,7 @@ async function stopTree(child, done, cdp, transport) {
     }
     if (await wait(2000)) return force
   }
-  throw fail('browser_close_failed', 'Chromium did not exit')
+  throw fail('browser_close_failed', `${transport === 'bidi' ? 'Firefox' : 'Chromium'} did not exit`)
 }
 
 // Only trust the banner emitted by this child. An endpoint file left by a
@@ -767,6 +788,24 @@ function firefoxEndpoint(child, timeout) {
   })
 }
 
+// Firefox's session.new waits for the browser's own startup-idle notice, which
+// some headless launches never reach. Nothing recovers such an instance: stop
+// it and start again, the last attempt alone getting the whole launch timeout.
+const BIDI_LAUNCH_ATTEMPTS = 3
+
+async function connectLaunchedFirefox(start, stop, timeout) {
+  for (let attempt = 1; ; attempt++) {
+    const endpoint = await firefoxEndpoint(start(), timeout)
+    try {
+      // The shorter wait is for the handshake alone; commands keep the caller's timeout.
+      return await connectBiDi(endpoint, { timeout, handshake: attempt < BIDI_LAUNCH_ATTEMPTS ? Math.min(timeout, 5000) : timeout })
+    } catch (error) {
+      if (error.code !== 'bidi_timeout' || attempt >= BIDI_LAUNCH_ATTEMPTS) throw error
+      await stop()
+    }
+  }
+}
+
 async function bidiCookies(connection, userContext) {
   const partition = { type: 'storageKey', userContext }
   const { cookies } = await connection.send('storage.getCookies', { partition })
@@ -784,66 +823,76 @@ export async function openBrowser({ browser, profile, transport = 'port', headle
   const command = browserArgs({ browser, profile, transport, headless, url, args })
   await mkdir(profile, { recursive: true, mode: 0o700 })
   const release = await lockProfile(profile, { timeout: lockTimeout, root: lockRoot })
-  let child, done, cdp, closing, startupError
+  let child, done, link, closing, startupError
   const close = () => closing ??= (async () => {
-    const forced = child ? await stopTree(child, done, cdp, transport) : false
+    const forced = child ? await stopTree(child, done, link, transport) : false
     // A failed stop must not let another launch write to a still-open profile.
     await release()
     return { forced }
   })()
-  try {
-    const file = join(profile, 'DevToolsActivePort')
-    // a Chrome that is still letting go of the profile holds it on Windows
-    // (EBUSY); rm tries again on that (plugins#2769)
-    if (transport === 'port') await rm(file, { force: true, maxRetries: 10, retryDelay: 100 })
-    const stdio = ['ignore', 'ignore', 'pipe']
-    if (transport === 'pipe') stdio.push('pipe', 'pipe')
+  const stdio = ['ignore', 'ignore', 'pipe']
+  if (transport === 'pipe') stdio.push('pipe', 'pipe')
+  const start = () => {
     child = spawnProcess(browser, command, { stdio, detached: process.platform !== 'win32', env })
     child.stderr?.on('data', chunk => {
       if (/No usable sandbox|Failed to move to new namespace|Running as root without --no-sandbox/i.test(chunk)) startupError = 'Chromium 无法启用沙箱，请检查用户命名空间设置。'
       if (/Missing X server|cannot open display/i.test(chunk)) startupError = 'Chromium 无法连接显示服务，请检查 DISPLAY。'
     })
     done = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve) })
+    return child
+  }
+  try {
+    const file = join(profile, 'DevToolsActivePort')
+    // a Chrome that is still letting go of the profile holds it on Windows
+    // (EBUSY); rm tries again on that (plugins#2769)
+    if (transport === 'port') await rm(file, { force: true, maxRetries: 10, retryDelay: 100 })
     if (transport === 'bidi') {
-      const endpoint = await firefoxEndpoint(child, timeout)
-      const bidi = await connectBiDi(endpoint, { timeout })
-      cdp = bidi // stopTree owns only the connection made for this child.
+      const bidi = await connectLaunchedFirefox(start, () => stopTree(child, done, undefined, transport), timeout)
+      link = bidi // stopTree owns only the connection made for this child.
       await bidi.send('session.subscribe', { events: ['browsingContext.contextDestroyed'] })
-      if (url !== 'about:blank') await (await bidi.page()).goto(url)
+      // A reused profile can restore other tabs first, so the launch URL goes to a tab of our own.
+      const home = await bidi.newPage()
+      try { if (url !== 'about:blank') await home.goto(url) }
+      catch (error) { await home.close().catch(() => {}); throw error }
       return {
         ...bidi, child, close,
+        // Without a match the launch tab is meant while it lives, as the first window was for Chromium.
+        page({ match, timeout: wait = timeout } = {}) {
+          return match || home.exited ? bidi.page({ match, timeout: wait }) : Promise.resolve(home)
+        },
         cookies: () => bidiCookies(bidi, 'default'),
         get exited() { return child.exitCode !== null || child.signalCode !== null || bidi.exited },
         get startupError() { return startupError },
       }
     }
+    start()
     await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
-    if (transport === 'pipe') cdp = pipeClient(child, timeout)
-    if (transport === 'port') cdp = await portClient(file, child, timeout)
-    if (cdp) await cdp.send('Browser.getVersion')
+    if (transport === 'pipe') link = pipeClient(child, timeout)
+    if (transport === 'port') link = await portClient(file, child, timeout)
+    if (link) await link.send('Browser.getVersion')
     const targets = async () => {
-      if (!cdp) throw noCDP()
-      const { targetInfos } = await cdp.send('Target.getTargets')
+      if (!link) throw noCDP()
+      const { targetInfos } = await link.send('Target.getTargets')
       return targetInfos.filter(t => t.type === 'page' && typeof t.url === 'string')
     }
     const page = async ({ match, timeout: wait = timeout } = {}) => {
-      const target = await until(async () => (await targets()).find(t => !match || match(t.url)), wait)
-      return localPage(cdp, target.targetId)
+      const target = await until(async () => (await targets()).find(t => !match || match(t.url)), wait, 'cdp')
+      return localPage(link, target.targetId)
     }
     return {
-      child, page, send: cdp?.send, close,
+      child, page, send: link?.send, close,
       async newPage() {
-        if (!cdp) throw noCDP()
-        const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' })
-        return localPage(cdp, targetId)
+        if (!link) throw noCDP()
+        const { targetId } = await link.send('Target.createTarget', { url: 'about:blank' })
+        return localPage(link, targetId)
       },
       async pages() { return (await targets()).map(t => t.url) },
       async cookies() {
-        if (!cdp) throw noCDP()
-        const { cookies } = await cdp.send('Storage.getCookies')
+        if (!link) throw noCDP()
+        const { cookies } = await link.send('Storage.getCookies')
         return cookies
       },
-      get exited() { return child.exitCode !== null || child.signalCode !== null || !!cdp?.exited },
+      get exited() { return child.exitCode !== null || child.signalCode !== null || !!link?.exited },
       get startupError() { return startupError },
     }
   } catch (error) {

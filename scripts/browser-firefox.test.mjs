@@ -6,8 +6,11 @@
 // only a loopback synthetic site and closes the browser it started. Failure
 // families covered here:
 //  - launch: no BiDi handshake, wrong protocol, missing child, real profile used
+//  - launch tab: the launch URL opens in a tab of its own, never the startup
+//    about:blank tab, and a relaunch of the same profile keeps that contract
 //  - page: selection, evaluate decoding and errors, navigation, close/exited,
-//    timeouts, closed-tab calls, protocol error names
+//    timeouts, closed-tab calls, protocol error names, a tab closed elsewhere
+//    rejects an in-flight waitForURL with bidi_closed
 //  - cookies: default partition unnormalized (value object, expires in seconds) or
 //    mixed with isolated partitions
 //  - isolation: contexts sharing jars, keepContext/reuse, only the owner
@@ -396,4 +399,68 @@ test('a BiDi route answers and blocks requests without reaching the origin, and 
     assert.equal(await read(page, '/callback'), 'origin')
     assert.equal(hits.total - before, 1, 'a closed tab kept its interception alive')
   } finally { await handle?.close().catch(() => {}) }
+})
+
+// A reused profile can restore other tabs first, so the launch URL must always
+// land in a tab of its own: handle.page() without a match is that tab, never
+// the startup about:blank tab, also after relaunching the same profile.
+test('the launch URL opens in a tab of its own, also after relaunching the same profile', { ...firefoxTest, timeout: 120000 }, async (t) => {
+  const base = await syntheticSite(t)
+  const first = `${base}/start`, second = `${base}/next`
+  const dir = profileDir()
+  const profile = join(dir, 'profile'), lockRoot = join(dir, 'locks')
+  let handle
+  t.after(() => cleanup(dir, handle))
+  const launch = async (url) => {
+    handle = await openBrowser({ browser: firefox, profile, transport: 'bidi', headless: true, url, lockRoot, timeout: 30000 })
+    const page = await handle.page()
+    const pages = await handle.pages()
+    assert.equal(await page.url(), url)
+    assert.ok(pages.includes(url), `pages() must list the launch URL: ${pages.join(', ')}`)
+    assert.ok(pages.includes('about:blank'), `startup about:blank tab missing from pages(): ${pages.join(', ')}`)
+    const { contexts } = await handle.send('browsingContext.getTree', { maxDepth: 0 })
+    const blank = contexts.filter(entry => entry.url === 'about:blank')
+    assert.ok(blank.length > 0, 'the startup about:blank tab was not listed')
+    assert.ok(!blank.some(entry => entry.context === page.targetId),
+      `handle.page() returned the startup about:blank tab: ${page.targetId}`)
+    return pages
+  }
+  await launch(first)
+  const firstPid = handle.child.pid
+  await handle.close()
+  assert.equal(handle.exited, true)
+  await waitFor(() => !processExists(firstPid), 10000, `Firefox pid ${firstPid} to exit after close`)
+  const pages = await launch(second)
+  assert.ok(pages.includes(second), `second launch pages() missing ${second}: ${pages.join(', ')}`)
+  await handle.close()
+  assert.equal(handle.exited, true)
+})
+
+// A tab closed elsewhere (not through the page handle) must fail an in-flight
+// waitForURL right away with bidi_closed instead of waiting out its timeout.
+test('a tab closed elsewhere rejects an in-flight waitForURL with bidi_closed', { ...firefoxTest, timeout: 120000 }, async (t) => {
+  const base = await syntheticSite(t)
+  const start = `${base}/start`
+  const dir = profileDir()
+  const profile = join(dir, 'profile'), lockRoot = join(dir, 'locks')
+  let handle
+  t.after(() => cleanup(dir, handle))
+  handle = await openBrowser({ browser: firefox, profile, transport: 'bidi', headless: true, url: start, lockRoot, timeout: 30000 })
+  const other = await handle.newPage()
+  await other.goto(`${base}/isolated`)
+  await other.waitForURL(url => url.endsWith('/isolated'), { timeout: 15000 })
+  const waiting = other.waitForURL(url => url.endsWith('/never'), { timeout: 30000 })
+  waiting.catch(() => {})
+  await new Promise(resolve => setTimeout(resolve, 200))
+  const closedAt = Date.now()
+  await handle.send('browsingContext.close', { context: other.targetId })
+  const error = await waiting.then(() => undefined, caught => caught)
+  const elapsed = Date.now() - closedAt
+  assert.ok(error, 'waitForURL resolved although its tab was closed elsewhere')
+  assert.equal(error.code, 'bidi_closed')
+  assert.ok(elapsed < 5000, `waitForURL took ${elapsed}ms to reject after the tab was closed`)
+  assert.equal(other.exited, true)
+  assert.ok(!(await handle.pages()).includes(`${base}/isolated`), 'closed tab still listed')
+  await handle.close()
+  assert.equal(handle.exited, true)
 })

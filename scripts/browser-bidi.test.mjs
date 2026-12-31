@@ -12,9 +12,13 @@
 // sleeping. Bun.serve is the only runtime here that serves WebSockets, so every
 // case carries the `bidi` guard and a plain Node run skips them.
 import { strict as assert } from 'node:assert'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import { connectBiDi } from './browser.mjs'
+import { connectBiDi, openBrowser } from './browser.mjs'
 
 const bidi = typeof Bun === 'undefined' ? { skip: 'the fake BiDi endpoint needs Bun.serve' } : {}
 
@@ -40,7 +44,7 @@ const TWO = [{ context: 'tab-a', url: 'https://example.com/a' }, { context: 'tab
 function fakeBiDi({ sessionId = 'fake-session', contexts = [TWO[0]] } = {}) {
   const world = { contexts: contexts.map(c => ({ userContext: 'default', clientWindow: 'win-1', ...c })) }
   const commands = [], sockets = [], waiting = []
-  let connections = 0, seq = 0, cursor = 0, scripted = false, scriptValue
+  let connections = 0, seq = 0, cursor = 0, scripted = false, scriptValue, closes = 0
   const inContext = cmd => world.contexts.find(c => c.context === (cmd.params?.target?.context ?? cmd.params?.context))
   const evaluated = cmd => {
     const expression = String(cmd.params?.expression ?? '')
@@ -79,6 +83,7 @@ function fakeBiDi({ sessionId = 'fake-session', contexts = [TWO[0]] } = {}) {
     websocket: {
       open(ws) { connections += 1; sockets.push(ws) },
       message(ws, raw) { let msg = null; try { msg = JSON.parse(String(raw)) } catch { return } received(ws, msg) },
+      close() { closes += 1 },
     },
   })
   const last = () => sockets.at(-1)
@@ -87,6 +92,7 @@ function fakeBiDi({ sessionId = 'fake-session', contexts = [TWO[0]] } = {}) {
     commands,
     methods: () => commands.map(c => c.method),
     connections: () => connections,
+    closes: () => closes,
     set(method, fn) { answers[method] = fn },
     hold(method) { answers[method] = () => undefined },
     // replyWith also restores the default evaluator, so an earlier `set` of
@@ -557,4 +563,253 @@ test('a handler calling abort() sends network.failRequest', bidi, async t => {
     assert.deepEqual(seen, [['https://example.com/app/blocked', 'POST']])
     await stop()
   } finally { await handle.close() }
+})
+
+// Launching a browser: openBrowser takes a throwaway profile, lock root and an
+// executable path that only has to exist. spawnProcess hands back a fake child
+// with no pid, so stopTree never signals a real process, and the child's stderr
+// emits the loopback banner of the endpoint chosen for that spawn.
+const settle = promise => promise.then(value => ({ value }), error => ({ error }))
+
+async function waitFor(check, message, ms = 2000) {
+  const deadline = Date.now() + ms
+  while (!check()) {
+    if (Date.now() >= deadline) assert.fail(message)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+function launchSeams(endpoints) {
+  const spawns = []
+  const spawnProcess = (executable, args, options) => {
+    const child = new EventEmitter()
+    child.stderr = new EventEmitter()
+    child.pid = undefined
+    child.exitCode = null
+    child.signalCode = null
+    child.kill = () => { child.killed = true; return true }
+    const endpoint = endpoints[spawns.length]?.url
+    spawns.push({ executable, args, options, child })
+    if (endpoint) setTimeout(() => child.stderr.emit('data', Buffer.from(`WebDriver BiDi listening on ${endpoint}\n`)), 0)
+    return child
+  }
+  return { spawns, spawnProcess }
+}
+
+function launchFixture(t, endpoints) {
+  const root = mkdtempSync(join(tmpdir(), 'bidi-wire-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const browser = join(root, 'firefox.exe')
+  writeFileSync(browser, '')
+  const profile = join(root, 'profile'), lockRoot = join(root, 'locks')
+  return { browser, profile, lockRoot, ...launchSeams(endpoints) }
+}
+
+test('contextDestroyed rejects an in-flight page command at once instead of waiting for the timeout', bidi, async t => {
+  const fake = fakeBiDi({ contexts: TWO })
+  fake.hold('script.evaluate')
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 2000 })
+  try {
+    const page = await handle.page()
+    let outcome
+    const pending = page.evaluate('1')
+    pending.then(value => { outcome = { value } }, error => { outcome = error })
+    await fake.next('script.evaluate')
+    fake.emit('browsingContext.contextDestroyed', info({ context: page.targetId, url: 'https://example.com/a' }))
+    // The status round trip returns after the event frame was delivered, long
+    // before the 2s command timeout could fire.
+    await flush(handle)
+    assert.ok(outcome, 'the held command settles on contextDestroyed, not at the timeout')
+    assert.equal(outcome.code, 'bidi_closed')
+    assert.equal(outcome.error, 'no such frame', 'the tab error keeps the protocol name')
+    assert.equal(outcome.name, 'Error', 'the rejection is not a TimeoutError')
+    assert.equal(page.exited, true)
+  } finally { await handle.close() }
+})
+
+test('a no such frame reply maps to bidi_closed and the vanished page sends nothing more', bidi, async t => {
+  const fake = fakeBiDi({ contexts: TWO })
+  t.after(() => fake.close())
+  const handle = await connectBiDi(fake.url, { session: 'existing' })
+  try {
+    assert.equal(fake.methods().includes('session.subscribe'), false, 'the connection never subscribed to contextDestroyed')
+    const page = await handle.page()
+    fake.hold('script.evaluate')
+    const pending = page.evaluate('1')
+    const cmd = await fake.next('script.evaluate')
+    fake.fail(cmd.id, 'no such frame', 'No such frame')
+    await assert.rejects(pending, error => {
+      assert.equal(error.code, 'bidi_closed', 'a vanished tab is reported as a closed tab')
+      assert.equal(error.error, 'no such frame', 'the protocol error name is kept')
+      return true
+    })
+    assert.equal(page.exited, true)
+    const before = fake.commands.length
+    await assert.rejects(page.evaluate('2'), error => {
+      assert.equal(error.code, 'bidi_closed')
+      assert.equal(error.error, 'no such frame')
+      return true
+    })
+    await assert.rejects(page.goto('https://example.com/next'), { code: 'bidi_closed' })
+    await assert.rejects(page.route('https://example.com/*', () => {}), { code: 'bidi_closed' })
+    await assert.rejects(page.waitForURL(() => true, { timeout: 200 }), { code: 'bidi_closed' })
+    assert.equal(await page.url(), '', 'a vanished page reports no url without asking the endpoint')
+    await page.close()
+    await flush(handle)
+    assert.deepEqual(fake.methods().slice(before), ['session.status'], 'only the flush crosses the wire after no such frame')
+    assert.equal(fake.methods().filter(m => m === 'script.evaluate').length, 1)
+  } finally { await handle.close() }
+})
+
+test('a launch navigates its own new tab, page() returns it, and page({match}) still picks by url', bidi, async t => {
+  const restored = { context: 'restored', url: 'https://restored.example/old' }
+  const fake = fakeBiDi({ contexts: [restored] })
+  t.after(() => fake.close())
+  const { browser, profile, lockRoot, spawns, spawnProcess } = launchFixture(t, [fake])
+  const handle = await openBrowser({ browser, profile, transport: 'bidi', url: 'https://example.com/start', timeout: 3000, lockRoot, spawnProcess })
+  try {
+    assert.equal(spawns.length, 1)
+    const created = fake.commands.find(c => c.method === 'browsingContext.create')
+    assert.ok(created, 'the launch tab is created with browsingContext.create')
+    const nav = fake.commands.filter(c => c.method === 'browsingContext.navigate').at(-1)
+    assert.ok(nav, 'the launch url is navigated')
+    assert.equal(nav.params.url, 'https://example.com/start')
+    assert.notEqual(nav.params.context, 'restored', 'the restored tab must not receive the launch url')
+    assert.equal(nav.params.context, 'tab-1', 'the launch url goes to the tab just created')
+    const trees = fake.methods().filter(m => m === 'browsingContext.getTree').length
+    const home = await handle.page()
+    assert.equal(home.targetId, 'tab-1', 'page() without a match is the launch tab, not the first tree entry')
+    assert.equal(fake.methods().filter(m => m === 'browsingContext.getTree').length, trees, 'the launch tab needs no getTree lookup')
+    assert.equal((await handle.page({ match: url => url === 'https://example.com/start' })).targetId, 'tab-1')
+    assert.equal((await handle.page({ match: url => url.endsWith('/old') })).targetId, 'restored', 'a match still picks by url from getTree')
+    // Once the launch tab is gone, page() falls back to getTree.
+    fake.emit('browsingContext.contextDestroyed', info({ context: 'tab-1', url: 'https://example.com/start' }))
+    await flush(handle)
+    assert.equal(home.exited, true)
+    assert.equal((await handle.page()).targetId, 'restored', 'after the launch tab exits page() searches the tree again')
+  } finally { await handle.close() }
+})
+
+test('after browser.close the handle disconnects without session.end and close sends none', bidi, async t => {
+  const fake = fakeBiDi()
+  t.after(() => fake.close())
+  // The runtime's sequence: browser.close, then disconnect() to drop the socket.
+  const one = await connectBiDi(fake.url)
+  await one.send('browser.close')
+  one.disconnect()
+  await assert.rejects(one.send('session.status'), { code: 'bidi_closed' }, 'disconnect closes the link without a word')
+  await one.close()
+  assert.deepEqual(fake.methods(), ['session.new', 'browser.close'], 'neither disconnect nor a later close sends session.end')
+  // A browser that drops the socket after browser.close is equally gone.
+  const two = await connectBiDi(fake.url)
+  const closed = new Promise(resolve => two.on('close', resolve))
+  await two.send('browser.close')
+  fake.drop()
+  await closed
+  const closeError = await two.close().then(() => null, error => error)
+  assert.equal(closeError, null, 'close after the browser dropped the link resolves')
+  assert.deepEqual(fake.methods(), ['session.new', 'browser.close', 'session.new', 'browser.close'], 'no session.end reaches the endpoint')
+})
+
+test('a session.new that never answers is abandoned and launched again', bidi, async t => {
+  const stuck = fakeBiDi()
+  stuck.hold('session.new')
+  const healthy = fakeBiDi()
+  t.after(() => { stuck.close(); healthy.close() })
+  const { browser, profile, lockRoot, spawns, spawnProcess } = launchFixture(t, [stuck, healthy])
+  const launch = await settle(openBrowser({ browser, profile, transport: 'bidi', url: 'https://example.com/start', timeout: 1200, lockRoot, spawnProcess }))
+  assert.equal(launch.error, undefined, `launch failed: ${launch.error?.code ?? launch.error?.message}`)
+  const handle = launch.value
+  try {
+    assert.equal(spawns.length, 2, 'the stalled launch is replaced by exactly one more')
+    assert.equal(stuck.connections(), 1)
+    assert.deepEqual(stuck.methods(), ['session.new'], 'the first launch stalled on session.new')
+    await waitFor(() => stuck.closes() === 1, 'the stalled connection was dropped before relaunching')
+    assert.equal(handle.child, spawns[1].child, 'the handle belongs to the second launch')
+    assert.equal(healthy.connections(), 1)
+    assert.equal(healthy.methods()[0], 'session.new')
+    assert.deepEqual(await handle.send('session.status'), { ready: true, message: '' })
+    const home = await handle.page()
+    assert.equal(home.targetId, 'tab-1')
+    assert.equal(await home.url(), 'https://example.com/start')
+  } finally { await handle.close() }
+  assert.equal(spawns.length, 2, 'closing the handle launches nothing more')
+})
+
+test('three unanswered launches reject with bidi_timeout after exactly three spawns', bidi, async t => {
+  const stuck = [fakeBiDi(), fakeBiDi(), fakeBiDi()]
+  for (const fake of stuck) fake.hold('session.new')
+  t.after(() => { for (const fake of stuck) fake.close() })
+  const { browser, profile, lockRoot, spawns, spawnProcess } = launchFixture(t, stuck)
+  const launch = await settle(openBrowser({ browser, profile, transport: 'bidi', url: 'https://example.com/start', timeout: 300, lockRoot, spawnProcess }))
+  assert.equal(launch.error?.code, 'bidi_timeout', `expected bidi_timeout, got ${launch.error?.code ?? 'a handle'}`)
+  assert.equal(spawns.length, 3, 'exactly three launches before giving up')
+  assert.deepEqual(stuck.map(f => f.methods()), [['session.new'], ['session.new'], ['session.new']])
+  assert.deepEqual(stuck.map(f => f.connections()), [1, 1, 1])
+  await waitFor(() => stuck.every(f => f.closes() === 1), 'every stalled connection is dropped')
+  assert.deepEqual(readdirSync(lockRoot), [], 'the failed launch releases the profile lock')
+})
+
+test('the handshake window bounds only session.new and leaves command timeouts alone', bidi, async t => {
+  const stalled = fakeBiDi()
+  stalled.hold('session.new')
+  t.after(() => stalled.close())
+  const started = Date.now()
+  await assert.rejects(connectBiDi(stalled.url, { timeout: 700, handshake: 200 }), { code: 'bidi_timeout' })
+  const handshake = Date.now() - started
+  assert.ok(handshake >= 150 && handshake < 600, `session.new was given ${handshake}ms, expected the 200ms handshake window`)
+  assert.deepEqual(stalled.methods(), ['session.new'])
+  assert.equal(stalled.connections(), 1)
+
+  const slow = fakeBiDi()
+  slow.hold('script.evaluate')
+  t.after(() => slow.close())
+  const handle = await connectBiDi(slow.url, { timeout: 700, handshake: 200 })
+  try {
+    assert.equal(slow.methods()[0], 'session.new')
+    const before = Date.now()
+    await assert.rejects(handle.send('script.evaluate', { target: { context: 'tab-a' }, expression: '1', awaitPromise: true }), { code: 'bidi_timeout' })
+    const command = Date.now() - before
+    assert.ok(command >= 500 && command < 1500, `the command was given ${command}ms, expected the caller's 700ms timeout`)
+  } finally { await handle.close() }
+})
+
+test('a discarded browsing context is resent once, and contextDestroyed during the retry is bidi_closed', bidi, async t => {
+  const fake = fakeBiDi({ contexts: TWO })
+  t.after(() => fake.close())
+  let navigations = 0
+  fake.set('browsingContext.navigate', cmd => {
+    navigations += 1
+    if (navigations === 1) { fake.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded'); return undefined }
+    return { navigation: 'nav-1', url: cmd.params.url }
+  })
+  const handle = await connectBiDi(fake.url, { session: 'existing', timeout: 2000 })
+  try {
+    const page = await handle.page()
+    const result = await settle(page.goto('https://example.com/start'))
+    assert.equal(result.error, undefined, `goto failed: ${result.error?.code ?? result.error?.message}`)
+    assert.equal(navigations, 2, 'the discarded command is sent exactly twice')
+    const sent = fake.commands.filter(c => c.method === 'browsingContext.navigate')
+    assert.equal(sent.length, 2)
+    assert.notEqual(sent[1].id, sent[0].id, 'the retry is a new command id')
+    assert.deepEqual(sent[1].params, sent[0].params, 'the retry carries the same params')
+  } finally { await handle.close() }
+
+  // A tab destroyed while the retry waits must end as a closed tab, not as a protocol error.
+  const dying = fakeBiDi({ contexts: TWO })
+  t.after(() => dying.close())
+  dying.hold('browsingContext.navigate')
+  const other = await connectBiDi(dying.url, { session: 'existing', timeout: 2000 })
+  try {
+    const page = await other.page()
+    const goto = page.goto('https://example.com/start')
+    const cmd = await dying.next('browsingContext.navigate')
+    dying.fail(cmd.id, 'discarded browsing context', 'Browsing context was discarded')
+    dying.emit('browsingContext.contextDestroyed', info({ context: page.targetId, url: 'https://example.com/a' }))
+    const outcome = await settle(goto)
+    assert.equal(outcome.error?.code, 'bidi_closed', `expected bidi_closed, got ${outcome.error?.code ?? 'success'}`)
+    assert.equal(outcome.error?.error, 'no such frame')
+    assert.equal(page.exited, true)
+  } finally { await other.close() }
 })
