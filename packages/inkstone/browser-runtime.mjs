@@ -142,7 +142,13 @@ export function browserInstallations(paths, { numberFirst = true } = {}) {
 }
 
 export function browserArgs({ browser, profile, transport = 'port', headless = false, url = 'about:blank', args = [] }) {
-  if (!profile || !browser || !['port', 'pipe', 'none'].includes(transport)) throw new TypeError('Expected a browser, profile and transport (port, pipe or none)')
+  if (transport === 'bidi') {
+    if (!profile || !browser || url.startsWith('-') || args.some(arg => /^(?:--?|\/)(?:p|profile\w*|createprofile|remote-\S*|marionette|user-data-dir)(?:[=:]|$)/i.test(arg)))
+      throw new TypeError('Firefox profile and transport must be set explicitly')
+    return ['--no-remote', '--new-instance', '--profile', resolve(profile), '--remote-debugging-port=0',
+      ...(headless ? ['--headless'] : []), ...args, 'about:blank']
+  }
+  if (!profile || !browser || !['port', 'pipe', 'none'].includes(transport)) throw new TypeError('Expected a browser, profile and transport (port, pipe, none or bidi)')
   if (args.some(arg => /^--(?:user-data-dir|remote-debugging-)/.test(arg)) || url.startsWith('-')) throw new TypeError('Browser profile and transport must be set explicitly')
   // Chrome++ otherwise relaunches itself and loses the inherited debugging pipe (#1830).
   const portable = ['chrome++.ini', 'version.dll'].some(name => isFile(join(dirname(browser), name)))
@@ -319,8 +325,8 @@ export async function connectBiDi(endpoint, { session = 'new', capabilities = {}
     socket.close()
     throw error
   }
-  const send = (method, params) => closing
-    ? Promise.reject(fail('bidi_closed', 'BiDi session is closing')) : socket.send(method, params)
+  const send = (method, params, wait = timeout) => closing
+    ? Promise.reject(fail('bidi_closed', 'BiDi session is closing')) : socket.send(method, params, undefined, wait)
   const targets = async () => (await send('browsingContext.getTree', { maxDepth: 0 })).contexts
   const pages = new Map()
   const pageFor = context => {
@@ -341,8 +347,8 @@ export async function connectBiDi(endpoint, { session = 'new', capabilities = {}
       const target = await until(async () => (await targets()).find(t => !match || match(t.url)), wait, 'bidi')
       return pageFor(target.context)
     },
-    async newPage() {
-      const { context } = await send('browsingContext.create', { type: 'tab' })
+    async newPage({ userContext } = {}) {
+      const { context } = await send('browsingContext.create', { type: 'tab', userContext })
       return pageFor(context)
     },
     close() {
@@ -594,8 +600,13 @@ async function stopTree(child, done, cdp, transport) {
     cdp?.close()
     if (await wait(5000)) return false
   } else if (cdp && !cdp.exited) {
-    await cdp.send('Browser.close', {}, undefined, 1500).catch(() => {})
-    cdp.close()
+    if (transport === 'bidi') {
+      await cdp.send('browser.close', {}, 1500).catch(() => {})
+      await cdp.close().catch(() => {})
+    } else {
+      await cdp.send('Browser.close', {}, undefined, 1500).catch(() => {})
+      cdp.close()
+    }
     if (await wait(3000)) return false
   }
   for (const force of [false, true]) {
@@ -614,9 +625,48 @@ async function stopTree(child, done, cdp, transport) {
   throw fail('browser_close_failed', 'Chromium did not exit')
 }
 
+// Only trust the banner emitted by this child. An endpoint file left by a
+// previous launch may now point at an unrelated browser on a recycled port.
+function firefoxEndpoint(child, timeout) {
+  return new Promise((resolve, reject) => {
+    let buffer = ''
+    const timer = setTimeout(() => finish(timedOut('Firefox did not publish a BiDi endpoint', 'bidi')), timeout)
+    const exited = () => finish(fail('browser_launch_failed', 'Firefox exited before publishing its BiDi endpoint'))
+    function finish(error, url) {
+      clearTimeout(timer)
+      child.stderr?.off('data', read)
+      child.off('exit', exited)
+      child.off('error', finish)
+      if (error) reject(error)
+      else resolve(url)
+    }
+    function read(chunk) {
+      const lines = (buffer + chunk).split('\n')
+      buffer = lines.pop().slice(-512)
+      for (const line of lines) {
+        const match = /^WebDriver BiDi listening on (ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+)(?:\/session)?\/?$/i.exec(line.trim())
+        if (match) return finish(null, `${match[1]}/session`)
+      }
+    }
+    child.stderr?.on('data', read)
+    child.once('exit', exited)
+    child.once('error', finish)
+  })
+}
+
+async function bidiCookies(connection, userContext) {
+  const partition = { type: 'storageKey', userContext }
+  const { cookies } = await connection.send('storage.getCookies', { partition })
+  return cookies.map(({ value, expiry, ...cookie }) => ({
+    ...cookie, expires: expiry ?? -1,
+    value: value.type === 'base64' ? Buffer.from(value.value, 'base64').toString('utf8') : value.value,
+  }))
+}
+
 export async function openBrowser({ browser, profile, transport = 'port', headless = false, url = 'about:blank', args = [], timeout = 30000, lockTimeout = 0, lockRoot, spawnProcess = spawn, env }) {
-  if (!browser) throw fail('browser_missing', 'No Chromium executable configured')
-  if (!isFile(browser)) throw fail('browser_launch_failed', 'Chromium executable not found')
+  const engine = transport === 'bidi' ? 'Firefox' : 'Chromium'
+  if (!browser) throw fail('browser_missing', `No ${engine} executable configured`)
+  if (!isFile(browser)) throw fail('browser_launch_failed', `${engine} executable not found`)
   const command = browserArgs({ browser, profile, transport, headless, url, args })
   await mkdir(profile, { recursive: true, mode: 0o700 })
   const release = await lockProfile(profile, { timeout: lockTimeout, root: lockRoot })
@@ -640,6 +690,19 @@ export async function openBrowser({ browser, profile, transport = 'port', headle
       if (/Missing X server|cannot open display/i.test(chunk)) startupError = 'Chromium 无法连接显示服务，请检查 DISPLAY。'
     })
     done = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve) })
+    if (transport === 'bidi') {
+      const endpoint = await firefoxEndpoint(child, timeout)
+      const bidi = await connectBiDi(endpoint, { timeout })
+      cdp = bidi // stopTree owns only the connection made for this child.
+      await bidi.send('session.subscribe', { events: ['browsingContext.contextDestroyed'] })
+      if (url !== 'about:blank') await (await bidi.page()).goto(url)
+      return {
+        ...bidi, child, close,
+        cookies: () => bidiCookies(bidi, 'default'),
+        get exited() { return child.exitCode !== null || child.signalCode !== null || bidi.exited },
+        get startupError() { return startupError },
+      }
+    }
     await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
     if (transport === 'pipe') cdp = pipeClient(child, timeout)
     if (transport === 'port') cdp = await portClient(file, child, timeout)
@@ -672,12 +735,55 @@ export async function openBrowser({ browser, profile, transport = 'port', headle
   } catch (error) {
     const alive = child?.exitCode === null && child?.signalCode === null
     await close()
-    if (!startupError && error.code === 'cdp_timeout' && alive) throw error
-    throw fail('browser_launch_failed', startupError || `Chromium 启动失败：${error.message}`)
+    if (!startupError && ['cdp_timeout', 'bidi_timeout'].includes(error.code) && alive) throw error
+    throw fail('browser_launch_failed', startupError || `${engine} 启动失败：${error.message}`)
+  }
+}
+
+async function isolatedBiDiTab(connection, url, createContext, userContext) {
+  if (createContext) {
+    const created = await connection.send('browser.createUserContext')
+    userContext = created.userContext
+    if (!userContext || userContext === 'default') throw fail('bidi_error', 'WebDriver returned no isolated user context')
+  } else {
+    if (!userContext || userContext === 'default') return null
+    const { userContexts } = await connection.send('browser.getUserContexts')
+    if (!userContexts.some(item => item.userContext === userContext)) return null
+  }
+  const dispose = () => connection.send('browser.removeUserContext', { userContext })
+  let page, closing
+  try {
+    page = await connection.newPage({ userContext })
+    // Check the browser actually honoured isolation before navigating.
+    const { contexts } = await connection.send('browsingContext.getTree', { root: page.targetId, maxDepth: 0 })
+    if (contexts[0]?.context !== page.targetId || contexts[0].userContext !== userContext)
+      throw fail('browser_capability', 'The requested user context is unavailable')
+    if (url && url !== 'about:blank') await page.goto(url)
+  } catch (error) {
+    await page?.close().catch(() => {})
+    if (createContext) await dispose().catch(() => {})
+    throw error
+  }
+  return {
+    ...page, browserContextId: userContext,
+    get exited() { return !!closing || page.exited },
+    async pages() {
+      if (closing || page.exited) return []
+      try { return [await page.url()] }
+      catch (error) { if (error.error === 'no such frame') return []; throw error }
+    },
+    async cookies() { return closing || page.exited ? [] : bidiCookies(connection, userContext) },
+    close({ keepContext = false } = {}) {
+      return closing ??= (async () => {
+        try { await page.close() }
+        finally { if (createContext && !keepContext) await dispose() }
+      })()
+    },
   }
 }
 
 export async function openIsolatedTab(connection, { url, createContext = false, browserContextId }) {
+  if (connection.protocol === 'bidi') return isolatedBiDiTab(connection, url, createContext, browserContextId)
   if (createContext) {
     const created = await connection.send('Target.createBrowserContext', { disposeOnDetach: false })
     browserContextId = created.browserContextId
