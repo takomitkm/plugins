@@ -1380,8 +1380,62 @@ const imagesSaid = (n, kept) =>
     : kept === 0
       ? `(this tool returned ${imagesWord(n)}, left out of this message, which says why)`
       : `(this tool returned ${imagesWord(n)}: ${kept} attached to this message, ${n - kept} left out of it, which says why)`
-// imagesGone is what it says when its message's images aren't sent again.
-const imagesGone = (n) => `(this tool returned ${imagesWord(n)}, no longer attached; call the tool again to see ${n === 1 ? "it" : "them"})`
+// noLonger is what a dropped image leaves behind. It never asks for the tool
+// again: a model comparing two screenshots opened A, then B, was told to
+// open A again, then B again, 318 turns long (#3138). Opened in one step,
+// both go with one message and are sent together.
+const noLonger = (n) =>
+  `no longer attached: only the latest images are sent. What you wrote about ${n === 1 ? "it" : "them"} still holds; don't guess at what you didn't note. To compare images, open all of them in the same step`
+// imagesGone is what it says when its message's images aren't sent again:
+// the whole of it once a conversation, and then in short. Said in full at
+// every result, thirteen times over, it sent the model back to look (#3138).
+const imagesGone = (n, told) => `(this tool returned ${imagesWord(n)}, ${told ? "no longer attached" : noLonger(n)}.)`
+// imagesOmitted says it for images no result speaks for: the user's own, and
+// those OpenCode puts in the message after its tools' results (#3010).
+const imagesOmitted = (n, told) => `(${n === 1 ? "an image was" : `${n} images were`} here, ${told ? "no longer attached" : noLonger(n)}.)`
+// imagesAgain is what is left where images were that a later message brings
+// back (broughtBack), or that were opened again there.
+const imagesAgain = (n) => `(${n === 1 ? "an image" : `${n} images`} of this message ${n === 1 ? "is" : "are"} attached to a later message.)`
+// BACK_MAX is how many images a message is sent with once earlier ones are
+// brought back to it, and BACK_BYTES their Base64 together. Kiro's own bounds
+// aren't known: these are magpie's, and an image opened there is never left out
+const BACK_MAX = 10
+const BACK_BYTES = 20 * 1024 * 1024
+const bytesOf = (img) => img?.source?.bytes
+
+// broughtBack is the earlier images the latest message is sent with, beside
+// its own. A model that opens an image again wants it next to what it opened
+// since: with only the latest images sent, that opening is what takes the
+// others away, and it opened a and b, then c, d and e, then a and b again
+// until it was stopped (#3138). So once an image of the latest message was
+// in an earlier one, all since then come back, the newest first when there
+// are too many. A conversation that opens nothing twice is sent as before.
+function broughtBack(entries, latest) {
+  const own = entries[latest].userInputMessage.images
+  const have = new Set(own.map(bytesOf))
+  const imagesAt = (i) => entries[i].userInputMessage?.images ?? []
+  let first = 0
+  while (first < latest && !imagesAt(first).some((img) => have.has(bytesOf(img)))) first++
+  const back = []
+  let bytes = own.reduce((n, img) => n + (bytesOf(img)?.length ?? 0), 0)
+  for (let i = latest - 1; i >= first; i--)
+    for (const img of imagesAt(i).toReversed()) {
+      const b = bytesOf(img)
+      if (typeof b !== "string" || have.has(b)) continue
+      if (own.length + back.length >= BACK_MAX || bytes + b.length > BACK_BYTES) return back.reverse()
+      have.add(b)
+      bytes += b.length
+      back.push({ img, from: openedBy(entries, i, img) })
+    }
+  return back.reverse()
+}
+
+// openedBy is the call whose result held an image, as the model wrote it
+function openedBy(entries, i, img) {
+  const r = (entries[i].userInputMessage.userInputMessageContext?.toolResults ?? []).find((r) => toolImages.get(r)?.images.includes(img))
+  const call = r && entries[i - 1]?.assistantResponseMessage?.toolUses?.find((c) => c.toolUseId === r.toolUseId)
+  return call ? `${call.name} ${JSON.stringify(call.input ?? {}).slice(0, 200)}` : "an earlier message"
+}
 const sayImages = (r, said) => {
   const t = toolImages.get(r)
   if (t) r.content = [{ text: joinNonEmpty(t.text, said(t.images)) }]
@@ -1390,6 +1444,33 @@ const sayImages = (r, said) => {
 // toolID is a tool call's id as Kiro takes one: another vendor's becomes
 // one of Kiro's own, the same each time.
 const toolID = (id) => (TOOL_ID.test(id ?? "") ? id : "t_" + createHash("sha256").update(String(id ?? "")).digest("base64url").slice(0, 32))
+
+// orderToolIds: Kiro shows one turn's calls and results sorted by id, and
+// leaves that turn's images in the order they were sent, with no word of
+// whose they are. Six reads issued as p6, p3, p1… had every image named
+// wrongly, and none once their ids sorted in issue order (#3179). So in a
+// turn answered with images the results, and the images they hold, go in the
+// order of their calls, and ids that don't sort that way, capitals told apart
+// or not, say their place first. The rest of the id stays: a bare number would
+// be another one once earlier turns are dropped, and could be another turn's.
+function orderToolIds(entries) {
+  entries.forEach((e, i) => {
+    const uses = e.assistantResponseMessage?.toolUses
+    const u = entries[i + 1]?.userInputMessage
+    if (!(uses?.length > 1) || !u?.images?.length) return
+    const place = new Map(uses.map((c, n) => [c.toolUseId, n]))
+    if (place.size < uses.length) return // one id twice: whose result is whose isn't known
+    const results = u.userInputMessageContext?.toolResults ?? []
+    results.sort((a, b) => place.get(a.toolUseId) - place.get(b.toolUseId))
+    // an image no result holds (OpenCode's, the user's own) keeps its place
+    const held = results.flatMap((r) => toolImages.get(r)?.images ?? []).filter((img) => u.images.includes(img))
+    let n = 0
+    u.images = u.images.map((img) => (held.includes(img) ? held[n++] : img))
+    const sorted = (key) => uses.every((c, n) => !n || key(uses[n - 1].toolUseId) < key(c.toolUseId))
+    if (sorted((id) => id) && sorted((id) => id.toLowerCase())) return
+    for (const x of [...uses, ...results]) x.toolUseId = `n${String(place.get(x.toolUseId)).padStart(3, "0")}_${x.toolUseId}`.slice(0, 64)
+  })
+}
 
 // Kiro answers a tool named past 64 characters, or outside these, "Invalid
 // tool use format." and won't raise the limit (kirodotdev/Kiro#7684), while
@@ -1405,6 +1486,16 @@ const toolName = (name) => {
   if (TOOL_NAME.test(n)) return n
   const hash = createHash("sha256").update(n).digest("hex").slice(0, 12)
   return n.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64 - 1 - hash.length) + "_" + hash
+}
+
+// callable is the caller's tools the model may call: none under tool_choice
+// none, the one named when one is. Kiro takes no tool_choice, and would call
+// any other tool it was given.
+function callable(req) {
+  const choice = req.tool_choice
+  if (choice?.type === "none") return []
+  const one = choice?.type === "tool" ? choice.name : ""
+  return (req.tools ?? []).filter((t) => !one || t?.name === one)
 }
 
 // toolNames is the name the caller knows for each tool a request names
@@ -1432,7 +1523,11 @@ function imageFormat(mediaType) {
 // addImage puts an Anthropic image block in images as Kiro takes it: the
 // bytes inline. One named only by a URL has no bytes to send and is left out.
 function addImage(images, p) {
-  if (p.source?.type === "base64" && p.source.data) images.push({ format: imageFormat(p.source.media_type), source: { bytes: p.source.data } })
+  if (p.source?.type === "base64" && p.source.data) {
+    const image = { format: imageFormat(p.source.media_type), source: { bytes: p.source.data } }
+    images.push(image)
+    return image
+  }
 }
 
 // ---- images over Kiro's size limit ---------------------------------------------------
@@ -1819,12 +1914,23 @@ function kiroRequest(req, model, profile, budget, conversation, scope, catalog) 
     const u = user()
     u.images = []
     const results = []
+    const resultText = new Map()
+    // AI SDK clients (OpenCode) put a tool's image after its result, not in
+    // it: `tool_result`, "Attached media from tool result:", then an image.
+    // It belongs to that result, unless several came before it: then nothing
+    // says whose it is, and imagesOmitted speaks for it once it is dropped.
+    let attached = false
+    let attachedTo = null
     for (const p of parts) {
       if (p?.type === "text") {
         if (p.text) texts.push(p.text)
+        attached = p.text === "Attached media from tool result:"
       } else if (p?.type === "document") texts.push(documentText(p))
-      else if (p?.type === "image") addImage(u.images, p)
-      else if (p?.type === "tool_result") {
+      else if (p?.type === "image") {
+        const image = addImage(u.images, p)
+        if (image && attached && results.length === 1) (attachedTo ??= new Map()).set(results.at(-1), [...(attachedTo.get(results.at(-1)) ?? []), image])
+      } else if (p?.type === "tool_result") {
+        attached = false
         let out = textOf(p.content)
         if (out.length > RESULT_LIMIT) out = out.slice(0, RESULT_LIMIT) + "\n… (cut)"
         // a tool's images (a screenshot, Codex's view_image, Claude Code's
@@ -1834,9 +1940,17 @@ function kiroRequest(req, model, profile, budget, conversation, scope, catalog) 
         const images = u.images.slice(before)
         const text = images.length ? joinNonEmpty(out, imagesSaid(images.length, images.length)) : out || "(no output)"
         const result = { toolUseId: toolID(p.tool_use_id), status: p.is_error ? "error" : "success", content: [{ text }] }
+        resultText.set(result, out)
         if (images.length) toolImages.set(result, { text: out, images })
         results.push(result)
       }
+    }
+    for (const [r, images] of attachedTo ?? []) {
+      const t = toolImages.get(r)
+      const text = t?.text ?? resultText.get(r) ?? ""
+      const all = [...(t?.images ?? []), ...images]
+      toolImages.set(r, { text, images: all })
+      r.content = [{ text: joinNonEmpty(text, imagesSaid(all.length, all.length)) }]
     }
     u.content = texts.join("\n\n")
     if (results.length) u.userInputMessageContext = { toolResults: results }
@@ -1886,6 +2000,7 @@ function kiroRequest(req, model, profile, budget, conversation, scope, catalog) 
     if (kept.length) u.userInputMessageContext = { toolResults: kept }
     if (!u.content && !u.userInputMessageContext) u.content = PROCEED
   })
+  orderToolIds(entries)
   // only the latest images are sent again, as Kiro's own agent does
   let latest = -1
   for (let i = entries.length - 1; i >= 0; i--)
@@ -1893,12 +2008,37 @@ function kiroRequest(req, model, profile, budget, conversation, scope, catalog) 
       latest = i
       break
     }
+  const back = latest < 0 ? [] : broughtBack(entries, latest)
+  const attached = new Set([...(entries[latest]?.userInputMessage.images ?? []).map(bytesOf), ...back.map((b) => bytesOf(b.img))])
+  // said is what is left where images were: those attached to the latest
+  // message, and those not
+  let told = false
+  const said = (images, gone) => {
+    const later = images.filter((img) => attached.has(bytesOf(img))).length
+    const n = images.length - later
+    const words = joinNonEmpty(later ? imagesAgain(later) : "", n ? gone(n, told) : "")
+    if (n) told = true
+    return words
+  }
   entries.forEach((e, i) => {
     const u = e.userInputMessage
     if (!u || (i === latest && u.images.length)) return
-    for (const r of u.userInputMessageContext?.toolResults ?? []) sayImages(r, (images) => imagesGone(images.length))
+    const results = u.userInputMessageContext?.toolResults ?? []
+    for (const r of results) if (toolImages.has(r)) sayImages(r, (images) => said(images, imagesGone))
+    // a result says its own images are gone; the message says the rest are
+    const onResults = new Set(results.flatMap((r) => toolImages.get(r)?.images ?? []))
+    const rest = u.images.filter((img) => !onResults.has(img))
+    if (rest.length) u.content = joinNonEmpty(u.content, said(rest, imagesOmitted))
     delete u.images
   })
+  if (back.length) {
+    const u = entries[latest].userInputMessage
+    u.images = [...u.images, ...back.map((b) => b.img)]
+    u.content = joinNonEmpty(
+      u.content,
+      `(after this message's own images, ${back.length === 1 ? "an earlier one is" : `${back.length} earlier ones are`} attached again, in this order, so that all can be looked at together:\n${back.map((b) => "- " + b.from).join("\n")}\nNone of them needs to be opened again.)`,
+    )
+  }
   for (const e of entries) if (e.assistantResponseMessage && !e.assistantResponseMessage.toolUses.length) delete e.assistantResponseMessage.toolUses
   // the instructions go as a turn of their own, before the conversation,
   // without Claude Code's billing line (withoutBillingLine)
@@ -1930,7 +2070,7 @@ function kiroRequest(req, model, profile, budget, conversation, scope, catalog) 
   const offered = new Set()
   const EMPTY = { type: "object", properties: {} }
   const hosted = hostedSearch(req)
-  for (const t of req.tools ?? []) {
+  for (const t of callable(req)) {
     if (hosted && t === hosted.tool) {
       // Kiro's own web search, run here when the model calls it (searching)
       offered.add(SEARCH_NAME)
@@ -3060,20 +3200,24 @@ function hostedSearch(req) {
   // as this provider searches (config: searches), passes it here rather
   // than searching for it: one this can't search with is refused, not
   // dropped, so a search asked for isn't silently gone
-  const searches = (req.tools ?? []).filter((t) => typeof t?.type === "string" && t.type.startsWith("web_search"))
+  const searches = callable(req).filter((t) => typeof t?.type === "string" && t.type.startsWith("web_search"))
   const odd = searches.find((t) => t.type !== SEARCH_TYPE || t.name !== SEARCH_NAME)
   if (odd) return { error: `the hosted web search on Kiro is {type: "${SEARCH_TYPE}", name: "${SEARCH_NAME}"}, not {type: ${JSON.stringify(odd.type)}, name: ${JSON.stringify(odd.name ?? null)}}; ` +
     "set provider.kiro.searches to false to have magpie search for it" }
   if (searches.length > 1) return { error: "web_search is offered more than once" }
   const tool = searches[0]
   if (!tool) return null
-  if ((req.tools ?? []).some((t) => t !== tool && toolName(t?.name ?? "") === SEARCH_NAME))
+  if (callable(req).some((t) => t !== tool && toolName(t?.name ?? "") === SEARCH_NAME))
     return { error: "two tools are named web_search: the hosted web search and another" }
   // Kiro's search has no place for where the user is
   if (tool.user_location) return { error: "web_search's user_location isn't supported on Kiro" }
-  const list = (v) => (Array.isArray(v) ? v.filter((d) => typeof d === "string" && d.trim()).map((d) => d.trim()) : [])
+  // a list that can't be read isn't taken for no list: the search would be
+  // held to nothing
+  const list = (v) => (v == null ? [] : (Array.isArray(v) ? v : [null]).map((d) => (typeof d === "string" ? d.trim() : null)).filter((d) => d !== ""))
   const allowed = list(tool.allowed_domains)
   const blocked = list(tool.blocked_domains)
+  if ([...allowed, ...blocked].some((d) => d === null || !readSite(d)))
+    return { error: "web_search's allowed_domains and blocked_domains must be lists of domains, such as \"example.com\" or \"example.com/docs\"" }
   if (allowed.length && blocked.length) return { error: "web_search takes allowed_domains or blocked_domains, not both" }
   // a max_uses given is a whole number of at least 1, as Anthropic's API
   // takes it; none given is SEARCH_USES, and none is more
@@ -3082,15 +3226,69 @@ function hostedSearch(req) {
   return { tool, uses: Math.min(tool.max_uses ?? SEARCH_USES, SEARCH_USES), allowed, blocked }
 }
 
-// a domain as Anthropic's allowed_domains and blocked_domains name one:
-// the host and its subdomains, and under a path when it gives one (a
-// host's case doesn't matter, a path's does)
-function inDomain(url, domain) {
-  const slash = domain.indexOf("/")
-  const host = (slash < 0 ? domain : domain.slice(0, slash)).replace(/^\*\./, "").toLowerCase()
-  const path = slash < 0 ? "" : domain.slice(slash)
-  const h = url.hostname.toLowerCase()
-  return (h === host || h.endsWith("." + host)) && (!path || url.pathname.startsWith(path))
+// a host as it is compared: lower case, punycode, no dot at its end; "" for
+// what is no host's name
+function plainHost(host) {
+  try {
+    const h = new URL("http://" + host).hostname.replace(/\.$/, "")
+    return /^([a-z0-9_.-]+|\[[0-9a-f:.]+\])$/.test(h) ? h : ""
+  } catch {
+    return ""
+  }
+}
+
+// a URL's path as it is compared: its ASCII decoded, and no empty, "." or
+// ".." part left in it; "" is the whole site's
+function plainPath(path) {
+  const kept = []
+  const decoded = new URL("http://x/" + path.replace(/^\/+/, "")).pathname
+    .replace(/%([0-9a-f]{2})/gi, (raw, hex) => (parseInt(hex, 16) < 0x80 ? String.fromCharCode(parseInt(hex, 16)) : raw.toUpperCase()))
+  for (const part of decoded.split("/")) {
+    if (part === "..") kept.pop()
+    else if (part && part !== ".") kept.push(part)
+  }
+  return kept.length ? "/" + kept.join("/") : ""
+}
+
+// a domain as Anthropic's allowed_domains and blocked_domains name one: its
+// host, and the path under it; null for what names none
+function readSite(said) {
+  const s = said.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/[?#].*$/s, "")
+  const slash = s.indexOf("/")
+  const host = plainHost((slash < 0 ? s : s.slice(0, slash)).replace(/^\*\./, ""))
+  return host ? { host, path: slash < 0 ? "" : plainPath(s.slice(slash)) } : null
+}
+
+// whether text is pattern, where "*" stands for anything; when open, only
+// begins with it
+function starMatch(text, pattern, open) {
+  const parts = pattern.split("*")
+  if (!text.startsWith(parts[0])) return false
+  if (parts.length === 1) return open || text === pattern
+  const last = open ? "" : parts.pop()
+  let at = parts[0].length
+  for (const part of parts.slice(1)) {
+    const i = text.indexOf(part, at)
+    if (i < 0) return false
+    at = i + part.length
+  }
+  return text.length - at >= last.length && text.endsWith(last)
+}
+
+// whether a page is in such a domain: the host, "www." or not, and its
+// subdomains, and under the path when it gives one (a host's case doesn't
+// matter, a path's does). A domain shut out is read wide: whatever its path
+// goes on with, and a page whose host can't be read is in it
+function inDomain(url, domain, shut = false) {
+  const site = readSite(domain)
+  const h = plainHost(url.hostname)
+  if (!site || !h) return shut
+  if (h !== site.host && !h.endsWith("." + site.host) && "www." + h !== site.host) return false
+  if (!site.path) return true
+  const path = plainPath(url.pathname)
+  if (shut) return starMatch(path, site.path, true)
+  const parts = path.split("/")
+  return site.path.split("/").every((part, i) => i < parts.length && starMatch(parts[i], part, false))
 }
 
 // searched is what each search found, by its server_tool_use id, as the
@@ -3220,7 +3418,7 @@ function searchAnswer(text, hosted) {
     // Kiro's search has no domain filter: what it found outside the domains
     // asked for is left out
     if (hosted.allowed.length && !hosted.allowed.some((d) => inDomain(url, d))) continue
-    if (hosted.blocked.some((d) => inDomain(url, d))) continue
+    if (hosted.blocked.some((d) => inDomain(url, d, true))) continue
     const title = typeof h.title === "string" && h.title.trim() ? h.title.trim() : url.href
     const age = typeof h.publishedDate === "string" && h.publishedDate ? h.publishedDate.slice(0, 64) : null
     // encrypted_content is the searcher's sealed copy of the page: Kiro
