@@ -1,613 +1,148 @@
-# magpie-community plugins
+# Magpie 插件运行时：W3C WebDriver BiDi 迁移（magpie-community/plugins #2431）
 
-> [!IMPORTANT]
-> **You don't need to send your plugin here.** Keep it in your own GitHub
-> repository and give the repository the **`magpie-plugin`** topic. magpie's
-> Plugins page lists it within minutes, under your name
-> ([how](https://usemagpie.ai/docs/plugins#publish)). This repository holds
-> only the plugins magpie's maintainers look after, and a pull request that
-> adds a new plugin from outside is closed.
->
-> **插件不用提交到这个仓库。** 放在你自己的 GitHub 仓库里，给仓库打上
-> **`magpie-plugin`** 这个 topic，几分钟内 magpie 的插件页就会列出它，署你自己的名字
-> （[怎么做](https://usemagpie.ai/docs/zh/plugins#publish)）。这个仓库只放 magpie
-> 维护者照看的插件，从外部新增插件的 PR 会被关闭。
+本分支（fork `takomitkm/plugins` 的 `feat/browser-w3c-bidi`，基线 `2979f5d4`）把
+`magpie-community/plugins` 的共享浏览器运行时 `scripts/browser.mjs` 扩展出 **W3C WebDriver BiDi**
+通道，让 9 个使用它的插件可以把登录/抓取放到**原生 Firefox** 上跑；Chromium（CDP）的实现
+原样保留，不用 CDP 回退冒充 BiDi。
 
-[OpenCode](https://opencode.ai) provider plugins for coding-plan
-subscriptions and decision APIs, and [gateway middleware](#gateway-middleware),
-[gateway hooks](#gateway-hooks), [routing strategies](#routing-strategies), [tools for every
-agent](#tools-for-every-agent), [pages](#pages) and [agents](#agents) for
-magpie, maintained by the community. To make one, see
-[Write your own](#write-your-own). Each provider package signs in to its
-vendor service and makes its requests. The packages work in OpenCode and in
-[magpie](https://usemagpie.ai), which runs OpenCode's provider plugins.
+- 上游基线：`2979f5d4`（Merge #3033: doubao-work 0.1.39 …）
+- 最后一个实现提交：`e7f99ca1`；本 README 是其后一个纯文档提交
+- 远端：`https://github.com/takomitkm/plugins` 分支 `feat/browser-w3c-bidi`（普通推送；未开 PR，未动 main，未推上游）
 
-| Package | Signs in to | Provider id |
+## 提交
+
+| 提交 | 内容 |
+|---|---|
+| `28d053bf` | `connectBiDi`：ws(s) 完整端点、新建/借用会话（`session: 'new'` / `'existing'`）、页面操作、脚本值解码、事件；协议测试 |
+| `8e31aa01` | `openBrowser({ transport: 'bidi' })`：原生 Firefox 启动（专属 profile、无头）、隔离 user context 标签页、cookies；真机测试 |
+| `23024f83` | Firefox 可执行文件自动查找；按标签页限定的 BiDi 请求路由 `page.route('*', handler)`（含 `network.addIntercept` 应答前事件的暂存竞态修复） |
+| `9bf12234` | 启动 URL 走自建标签页；关闭的标签页立刻以 `bidi_closed` 失败；卡住的 Firefox 自动重启；`cdp` 变量改中性名 |
+| `aabf7463` | BiDi 的 page / 隔离 tab 补上 `send` 与 `on`（DevTools 命令名以 `browser_capability` 拒绝）；启动失败只报 Firefox 文案；BiDi 启动后 stderr 持续排空 |
+| `c8780be6` | 9 个包的 `package.json` 各升一个补丁号（agnes 0.1.15、astudio 0.2.23、bailucode 0.6.16、gemini-web 0.2.25、inkstone 0.1.31、mclaw 0.5.23、meoo 0.1.15、sensenova 0.3.15、gcp-ai 0.2.22） |
+| `e7f99ca1` | 页面命令只发一次（`discarded browsing context` 原样抛给调用方）；`newPage` 与 `page({match})` 用只读 `script.evaluate` 探针等到标签页有文档才交出（`ready(deadline)`）；`waitForURL` 容忍该应答；关闭标签页/连接时清理 `leaving` 回调；启动参数文案改为 `port, pipe or none` |
+
+改动文件：`scripts/browser.mjs` 母本、9 份 `packages/*/browser-runtime.mjs`（`bun scripts/sync-browser.mjs`
+自动生成、与母本逐字节一致；`mclaw` 在 `packages/mclaw/browser-runtime.mjs`，`gcp-ai` 在
+`packages/gcp-ai/lib/browser-runtime.mjs`，其余在包根）、9 个 `package.json` 的版本号，以及 3 个新测试文件：
+`scripts/browser-bidi.test.mjs`、`scripts/browser-firefox.test.mjs`、`scripts/browser-bidi-consumer.test.mjs`。
+
+## 运行时现在有的 BiDi 能力
+
+- `connectBiDi(endpoint, { session = 'new' | 'existing', capabilities, timeout, handshake })`
+  - `session: 'new'`：自己建会话；`browser.close` + `disconnect()` 关闭自有连接。
+  - `session: 'existing'`：加入 WebDriver 驱动（如 msedgedriver）已协商好的 `webSocketUrl` 会话，只断自己的 socket，不发 `session.end`、不关别人的浏览器。
+- `openBrowser({ transport: 'bidi', browser?, profile, headless, url, args, timeout, ... })`
+  - 不给 `browser` 时按平台查找 Firefox 安装点（Windows / macOS / Linux）；`browser` 可给目录或可执行文件。
+  - 锁 profile、专属启动参数 `--no-remote --new-instance --profile … --remote-debugging-port=0 --headless about:blank`，拒绝调用方覆盖 profile / 调试端口。
+  - 从 stderr 读 `WebDriver BiDi listening on ws://127.0.0.1:PORT/session` 横幅；`session.new` 握手最多等 5 秒，超时（见下文 Firefox 已知问题）停掉重拉，最多 3 次。
+  - 自建 home 标签页，启动 URL 在该页打开；关闭时 `browser.close` 后断开并等进程退出，回收 profile 锁。
+- 页面对象（`page` / 隔离 tab）：`evaluate`（函数 + 参数或表达式）、`url`、`goto`（等到 interactive）、`waitForURL`、`close`、`newPage`、`pages`、`page({match})`、`cookies()`（`storage.getCookies`，把 BiDi `expiry` 映射成 `expires`）。
+- `page.send(method, params)`：BiDi 命令名（小写域，如 `script.evaluate`）原样发给会话；DevTools 名（首字母大写，如 `Network.getCookies`）抛 `browser_capability`（不是 `TypeError` 或 unknown command）。
+- `page.on(method, listener)`：本地监听（远程事件仍需 `session.subscribe`），只把本标签页的事件（`params.context` / `params.source.context`）交给监听器；无上下文字段的会话级事件也放行；返回取消函数。
+- `route(pattern, handler)`：只支持 `'*'`（共享运行时的所有真实调用方都是 `route('*')`）；用页面上下文限定的 `network.addIntercept` + `beforeRequestSent`，`continue` / `fulfill` / `abort` 对应 `continueRequest` / `fulfillRequest` / `failRequest`；`addIntercept` 应答前到达的 blocked 事件会先缓存再按 intercept id 过滤。
+- `openIsolatedTab(connection, { url, createContext, browserContextId })`：`storage.createUserContext` / `getUserContexts` / `removeUserContext`，核对标签页确实落在请求的 user context 再导航；只读 cookie 也按 user context 分区。
+- 打开中的标签页 `ready(deadline)`：只发只读 `script.evaluate(1)` 探针；一直 `discarded browsing context` 到期限则 `bidi_timeout`；`bidi_closed`/`bidi_unreachable`/探针自身超时原样抛出；其它应答视为可达，交给第一条真实命令。
+
+## 保留的 Chromium（CDP）部分
+
+`connectCDP`、`openBrowser` 的 `port` / `pipe` / `none` 三种启动、`browserArgs`（Chromium 参数）、
+`browserCandidates` 的 Chromium 路径表、CDP 页面对象（`evaluate` / `goto` / `waitForURL` / `route`
+（Fetch 拦截，支持 URL pattern）/ `on` / `send` / `close`）、`Storage.getCookies`、`Target.createBrowserContext`
+等**逐字未改**。文件里仍能看到 `cdp` 字样是因为这是「加通道」不是「替换」：9 个包目前都还依赖 CDP，
+Chromium 没有 WebDriver 驱动时也没有原生 BiDi。命名上用户问过的 `cdp` 变量已在 `9bf12234` 改成中性名。
+
+## 验证（本机，Windows 11 + Firefox 162.0.2）
+
+- 最终门禁 `bun test --timeout 120000`（`FIREFOX_TEST=C:/Program Files/Mozilla Firefox/firefox.exe`）：
+  **57 pass / 0 fail / 0 skip**，4 个文件：`browser-bidi.test.mjs` 38、`browser-firefox.test.mjs` 10（含真实 Firefox
+  9 条 + 1 条假子进程启动失败文案）、`browser-bidi-consumer.test.mjs` 7（含 2 条真机）、`sync-browser.test.mjs` 2。
+- 静态检查：`deno check --no-config --no-lock --no-npm scripts/browser.mjs` 退出 0；启用 `checkJs` 的 deno check
+  无未声明标识符（0 条 `TS2304`）；两条 semgrep 规则（`scripts/semgrep/loop-hazards-multilang.yml`、
+  `scripts/semgrep/nested-loop-index-clobber.yml`）无命中；`bun scripts/sync-browser.mjs --check` 退出 0；
+  `bun scripts/bumped.mjs 2979f5d46358b70037c04c1c782edafd5533297b` 输出 every package that changed … has a new version；
+  `git diff --check` 干净。
+- 上游旧套件在本机有 52 条基线失败，与基线逐条同名，不属于本分支改动（也未修复）；本分支不新增失败。
+- Edge 159 + msedgedriver（借用 `webSocketUrl` 会话）：`connectBiDi(url, { session: 'existing' })` 后
+  protocol/sessionId、pages、`goto`/`waitForURL`、evaluate、`on`/`off`、`page.close` 归属（关闭自身句柄不发
+  `session.end`，原会话仍可用）与 `openIsolatedTab({ createContext: true })` 复核通过；结束时 msedge、msedgedriver 进程为 0。
+- 历史 PR 替换对照（独立 detached worktree，覆盖 `scripts/browser.mjs` 后用各 PR 自己的 `sync-browser.mjs`
+  重新生成副本，再跑同一组测试与无头 Firefox 烟测）：#2462、#2488、#2939 相对各自基线无新增失败；
+  #2939 自有 1 条失败来自它的「等待迟到的 CDP 应答」特性，属预期差异（见 `#2939 叠加对照`）。
+- 终审 10 条发现：7 条已修（重发语义、测试名、Firefox 文案、send/on、版本号、leaving 清理、启动参数文案），
+  1 条无需修改（route 只支持 `*`，与 CDP 侧对 `*` 处理一致），2 条如实保留（BiDi 不能撤销已发命令；CI 没有 Firefox）。
+
+## 等价与缺口
+
+| 能力 | BiDi 侧 | 状态 |
 |---|---|---|
-| [agnes](packages/agnes) | Agnes AI international (agnes-ai.com), with browser sign-in, live text models, plan usage and USD balance | `agnes` |
-| [agnes-code](packages/agnes-code) | Agnes Code, both sites — international (agnes-ai.com) and China (agnes-ai.cn) as `agnes-code` and `agnes-code-cn` — with a browser loopback sign-in on any platform or the desktop's saved session (Windows): live models, daily credit check-in and points balance per site (unofficial) | `agnes-code`, `agnes-code-cn` |
-| [agy-cli](packages/agy-cli) | Not offered to new users, use agy-tui instead; whoever has it keeps it. Antigravity on your installed agy CLI through ACP (`agy acp`), with agy's own Google sign-in: only the models agy offers this client, a process pool, MCP tool bridge and session resume (unofficial) | `agy-cli` |
-| [agy-tui](packages/agy-tui) | Antigravity through agy's own interactive mode: each request is typed into the real agy TUI and its answer read from agy's transcript, with agy's own Google sign-in and its default agent. Text, images, videos and the agent's tools (unofficial) | `agy-tui` |
-| [antigravity](packages/antigravity) | Withdrawn for new users: Google suspends accounts it sees used this way. Kept working for whoever has it; use agy-tui instead | `antigravity` |
-| [astudio](packages/astudio) | iFlytek's AStudio (科大讯飞 Astron Studio desktop), with the desktop's saved credentials or a pasted model token: live model catalog, daily login-points check-in and points balance (unofficial) | `astudio` |
-| [atomcode](packages/atomcode) | AtomGit CodingPlan, with browser OAuth or the local AtomCode CLI's sign-in, signed requests, live models, quota windows and a read-only diagnostics page (unofficial) | `atomcode` |
-| [bailucode](packages/bailucode) | BAILU AI (白鹿) Open Platform (bailucode.com): an API key, or a browser sign-in that fetches the account's key — live models, the 白鹿通行证 quota (credits, tokens, per-protocol packs) on the card, and the portal's daily check-in | `bailucode` |
-| [catpaw](packages/catpaw) | Meituan's 妙手 CatPaw (ai.catpaw.meituan.com), with a browser web sign-in or the desktop client's saved credentials | `catpaw` |
-| [cline](packages/cline) | Cline (cline.bot): usage-billed models, ClinePass's and Cline's free ones, with Cline's device sign-in or an API key | `cline` |
-| [colab](packages/colab) | Open-weight models on your own Google Colab runtime via official google-colab-cli: isolated ADC profiles, a localhost-only OpenAI-compatible /v1 tunnel, prebuilt llama-cpp-python wheels from abetlen's index and preset GGUFs from Hugging Face | `colab` |
-| [codearts](packages/codearts) | Huawei Cloud CodeArts (码道) coding plans (Trial, personal and enterprise credits), with Huawei Cloud OAuth sign-in (unofficial) | `codearts` |
-| [comate](packages/comate) | Baidu Comate (文心快码, comate.baidu.com), with device sign-in, local Comate license reuse or pasted License/Cookie: live models with multipliers, session reuse, XML/MCP tool calls, images and points card (unofficial), by [DaBinBinah](https://github.com/DaBinBinah) | `comate` |
-| [commandcode](packages/commandcode) | Command Code plans (Pro, GOAT, Max, Ultra, Go, Teams Pro) | `commandcode-plan` |
-| [copilot](packages/copilot) | GitHub Copilot on GitHub.com or GitHub Enterprise, with premium request or credit quotas | `github-copilot` |
-| [cursor](packages/cursor) | Cursor subscriptions (Pro, Pro+, Ultra, Teams), on the API cursor-agent talks to | `cursor` |
-| [devin](packages/devin) | Devin subscription (the devin CLI's account) | `devin` |
-| [elevenlabs](packages/elevenlabs) | ElevenLabs text-to-speech with your API key: the account's TTS models on OpenAI's /v1/audio/speech | `elevenlabs` |
-| [factory](packages/factory) | Factory (Droid) subscription | `factory` |
-| [gcp-ai](packages/gcp-ai) | Google Cloud Vertex AI with your own gcloud / ADC login (needs `gcloud` and Chrome), plus the project's promotional credits | `gcp-ai` |
-| [grok](packages/grok) | Grok (SuperGrok / X Premium+), through the Grok Build CLI's sign-in | `grok` |
-| [gumloop](packages/gumloop) | Gumloop API key and user ID, with account models and a local credit estimate | `gumloop` |
-| [inferyard](packages/inferyard) | Local and remote-tunneled models started in InferYard Studio (v0.0.55+): reads only local `InferYard Studio/mcp-endpoint.json`, discovers running services via Studio's loopback MCP, and dynamically routes each model to its local port | `inferyard` |
-| [inkstone](packages/inkstone) | (Unofficial) 书生·端砚 Token Plan: browser sign-in gives the ink-credit balance, the 5-hour and 7-day windows and the credit packs, and creates an `ink-*` API key to serve the plan's models for chat | `intern-inkstone` |
-| [joycode](packages/joycode) | JoyCode IDE credits with JD account browser sign-in, live models and credit multipliers (unofficial) | `joycode` |
-| [doubao-work](packages/doubao-work) | Doubao Work (豆包工作), whose agent runs in the cloud with no API, through the Doubao desktop app driven the way a person uses it (macOS, Windows) | `doubao-work` |
-| [gemini-web](packages/gemini-web) | The Gemini web app (gemini.google.com), not Google's API: sign in through a local browser window or an explicit external Chromium over loopback CDP, or continue as a guest; one streamed call per request. Signed-in cards link to Google’s instructions for monthly API credits | `gemini-web` |
-| [gemini-decision](packages/gemini-decision) | Google's Gemini Decision 1 API (generativelanguage.googleapis.com) as a System One decision provider, with an AI Studio key: free-tier input tokens, multimodal states (image, audio, video, PDF) and OpenRouter-schema question adaptation | `gemini-decision` |
-| [gemini-acp-opencode](packages/gemini-acp-opencode) | Google AI Plan (OpenCode): unofficial bridge for Google AI Ultra only (1-month trial/preview with an unpublished monthly third-party app allowance) through your local OpenCode CLI over ACP (`opencode acp`), exposing OpenCode's `google-ai-plan/*` models (Gemini 4 Hydrogen, Neon, Carbon, Gemini 3.5 Flash Lite) on Google's per-user third-party app allowance (separate from `agy-tui`, `gcp-ai` and `gemini-web`). Requests follow Google's Unpaid Services Terms (prompts, code and responses logged for model improvement, including human review; full agent conversation sent), with no guarantee against account suspension/ban. Exports/imports local OpenCode `google-ai-plan` credentials (refresh token + DPoP key) into isolated profiles under `~/.local/state/magpie-google-ai-plan/accounts/`, reads Windows WinINET proxy from the registry, and multiplexes up to 3 warm sessions/account (6 total) over 1 shared `opencode acp` worker per active account with in-process HTTP MCP (5-min automatic idle exit, standby off by default) | `google-ai-plan` |
-| [kimi-work](packages/kimi-work) | Ordinary Kimi desktop Work subscription, through the desktop app's local sign-in; separate from Kimi Code | `kimi-work` |
-| [kiro](packages/kiro) | Kiro (Free, Pro, Pro+, Power), with Kiro's sign-in, kiro-cli's or the IDE's, or an API key | `kiro` |
-| [loomy](packages/loomy) | iFlytek's Loomy (loomyad.xunfei.cn), with SMS sign-in | `loomy` |
-| [magnific-api](packages/magnific-api) | Magnific image and video generation, with your API key: 20 native image and video models, and tools for every agent that reach all 140 generation endpoints | `magnific` |
-| [mclaw](packages/mclaw) | China Mobile Cloud's MClaw agent (ai.yun.139.com), with a browser sign-in that harvests the ticket and auto-fetches the llm key: live models with token multipliers, aitokens pool usage, auto renewal (unofficial) | `mclaw` |
-| [minimax](packages/minimax) | MiniMax Code (China): account credits and M Plan, with MiniMax Code's device sign-in | `minimax-code` |
-| [minimax](packages/minimax) | MiniMax Code (international): account credits and M Plan, with MiniMax Code's device sign-in | `minimax-code-global` |
-| [minimax-design-auth](packages/minimax-design-auth) | MiniMax Design desktop (China): read-only local session reuse or pasted token, live chat + native image/video/speech/ASR models and credit wallet; separate from MiniMax Code and opposite in direction to agent-minimax-design (unofficial) | `minimax-design` |
-| [minimax-design-auth](packages/minimax-design-auth) | MiniMax Design desktop (international): read-only local session reuse or pasted token, live chat + native image/video/speech/ASR models and credit wallet (unofficial) | `minimax-design-global` |
-| [mimo](packages/mimo) | Xiaomi MiMo, with a Xiaomi account | `mimo-app` |
-| [mistral-vibe](packages/mistral-vibe) | A Mistral Le Chat plan's Vibe allowance, through Mistral's own Vibe over ACP (`vibe-acp`), with Vibe's browser sign-in or a Vibe key, and the plan's Vibe month on the card | `mistral-vibe` |
-| [nous](packages/nous) | Nous Portal models, with Nous Portal's device sign-in | `nous-portal` |
-| [omp-pass](packages/omp-pass) | OMP Pass (oh-my-pi's Stencil Cloud subscription), with browser or `sk-omp-` key sign-in, each model on its own protocol, and the 5-hour and weekly windows | `omp-pass` |
-| [openai-decisions](packages/openai-decisions) | OpenAI's native Decisions API as System One for magpie's classifiers and decision groups, with standard API-key sign-in and per-question refusal handling | `openai-decisions` |
-| [opendesign](packages/opendesign) | Open Design Cloud (open-design.ai), with device sign-in, chat models and native Seedance / Wan / MAGI video generation | `opendesign` |
-| [qoder](packages/qoder) | Qoder personal and Enterprise models (qoder.com), with device or PAT sign-in | `qoder` |
-| [qoder](packages/qoder) | Qoder CN subscription (qoder.cn), with Qoder CN's device sign-in | `qoder-cn` |
-| [qoder](packages/qoder) | Qoder CN Teams (qoder.com.cn), with Qoder CN's device sign-in and the organization kept on the account | `qoder-team` |
-| [qwen-token-plan-cookie](packages/qwen-token-plan-cookie) | Qwen Token Plan (Cookie): read-only usage from a user-pasted console Cookie instead of the built-in CLI device authorization, beside API-key text models on Chat and Anthropic Messages; it does not take over the built-in provider or select models | `qwen-token-plan-cookie` |
-| [raccoon](packages/raccoon) | SenseTime Raccoon (商汤小浣熊, xiaohuanxiong.com): account credits and daily check-in, with browser sign-in or Raccoon desktop's sign-in | `raccoon` |
-| [river](packages/river) | River (river.ai) pay-as-you-go inference, with your API key: per-account models, documented reasoning efforts and live prices | `river` |
-| [sakana](packages/sakana) | Sakana AI (Fugu Max and Namazu) via its private chat website, with streaming and reasoning (unofficial; account risk is yours), by [DaBinBinah](https://github.com/DaBinBinah) | `sakana` |
-| [sap-aicore](packages/sap-aicore) | SAP AI Core deployments for account-scoped GPT Responses and Claude Messages models | `sap-aicore` |
-| [sensenova](packages/sensenova) | SenseNova (商汤日日新) Token Plan: browser or password sign-in gives the credit pools, windows and grants, and the plan's models — the browser sign-in reuses or creates a Token Plan API key for you | `sensenova-token-plan` |
-| [stepcode](packages/stepcode) | StepCode's StepFun account: the desktop's own login on this machine or a browser sign-in on the Chinese or international site, live Step Plan models, the 5-hour and 7-day windows, monthly credits, and the pay-as-you-go balance (unofficial) | `stepcode` |
-| [stepfun-studio](packages/stepfun-studio) | StepFun Studio's web sign-in (Oasis): Studio Playground models, the 40% Studio creation quota, and a prompt-based local tool bridge for Claude Code/OpenCode/ZCode/Pi; separate from StepCode (Studio `/studio/stream` vs StepCode `/step_plan/v1`) (unofficial) | `stepfun-studio` |
-| [subq](packages/subq) | SubQ (subq.ai) with your API key: its Savant chat models with a 4M-token context, the `low`/`high`/`max` reasoning efforts, images, tools and streaming (Snap, the decisions model, serves no completions) | `subq` |
-| [trae](packages/trae) | Trae CN (trae.cn) and Trae international (trae.ai), free tier included, with Trae's browser sign-in (experimental) | `trae-cn`, `trae-global` |
-| [workbuddy](packages/workbuddy) | WorkBuddy (China build, CodeBuddy plan) | `workbuddy` |
-| [workbuddy](packages/workbuddy) | WorkBuddy (international build) | `workbuddy-ai` |
-| [zcode](packages/zcode) | ZCode: Z.ai / BigModel (智谱) GLM Coding Plan, team seats, Start Plan, daily claim of its gift plans | `zcode` |
-| [zed](packages/zed) | Zed (Pro, Pro Trial, Student, Business): Anthropic, OpenAI, Google and xAI models hosted by Zed | `zed` |
-| [zen-free](packages/zen-free) | OpenCode Zen free models with the public credential | `opencode-zen-free` |
+| `connectBiDi` 新会话 | WebSocket + `session.new`/`session.end` | 等价（自有实现） |
+| 借用已有 WebDriver 会话 | `webSocketUrl` + `session: 'existing'` | 等价（只断自己） |
+| 启动浏览器 | `openBrowser({ transport: 'bidi' })` → 原生 Firefox | 可用；Chromium 系需驱动借用会话，pipe/none 无 BiDi |
+| 页面 evaluate/goto/waitForURL/close | `script.evaluate` / `browsingContext.navigate` 等 | 等价（goto 等 interactive，url 读已提交文档） |
+| 隔离上下文 | `browser.createUserContext` / `removeUserContext` / 分区 cookies | 等价（隔离 tab 自身 cookies 只读） |
+| 请求路由 | `network.addIntercept` + `beforeRequestSent` | 仅 `'*'`；`addIntercept` 不带 `urlPatterns`（与 CDP 对 `*` 一致，每个请求多两次往返） |
+| `page.send('Network.*')` 等 DevTools 名 | 拒绝为 `browser_capability` | 无等价（BiDi 协议名小写） |
+| cookie 写入 / Input / Network / Target / Fetch 命令 | 运行时未封装 | 无等价（包若直调会在 BiDi 上失败） |
+| 多会话 | Firefox 每进程 1 个会话 | 硬限制 |
+| 撤销已发命令 | 协议不支持 | 关闭标签页时只停止等待并报 `bidi_closed`，命令仍可能在浏览器执行 |
 
-Decision providers are used through magpie's classifiers and `/v1/systemone`;
-see their package READMEs for client compatibility.
+## 还没做的 / 未验证
 
-## Gateway middleware
+1. **9 个插件还没切到 BiDi**（没有任何登录流程在 Firefox 上实跑过）。各包包装层写死 transport 且仍有 CDP 专属调用：
 
-These packages aren't OpenCode plugins. magpie runs them in its gateway, on the requests every agent sends and the replies it gets back, whichever provider serves them. Each one is a port of something [New API](https://github.com/QuantumNous/new-api) does for its channels, or something agents commonly need.
+   | 包 | 写死的 transport | 仍直接调的 DevTools 命令 |
+   |---|---|---|
+   | agnes | `"port"`（`index.mjs:803`） | `Target.getBrowserContexts`（`index.mjs:182`） |
+   | astudio | `"pipe"`（`browser.mjs:43`） | `Target.getBrowserContexts`（`:100`）、`Storage.setCookies`（`:108`） |
+   | bailucode | `"none"`/`"port"`（`index.mjs:563`/`:606`） | `Target.getBrowserContexts`（`:695`）、`Storage.setCookies`（`:700`）、`Storage.getCookies`（`:708`） |
+   | gcp-ai | `"pipe"`/`"none"`（`lib/browser.mjs:272`/`:336`） | `Network.setCacheDisabled` / `Network.setBypassServiceWorker`（`:560-561`）、`Storage.setCookies`（`:606`） |
+   | gemini-web | `"port"`/`"none"`（`browser.mjs:131`/`:170`） | `Storage.setCookies`（`browser.mjs:111`）、`Input.insertText` / `Input.dispatchKeyEvent`（`enterprise-page.mjs:137,150-151`） |
+   | inkstone | `"port"`/`"none"`（`lib/browser.mjs:134`） | `Target.createBrowserContext`（`:58`）、`Target.disposeBrowserContext`（`:49`）、`Storage.setCookies`（`:63`） |
+   | mclaw | `"pipe"`（`browser.mjs:94`） | `Storage.setCookies`（`:243`） |
+   | meoo | `"port"`（`src/browser-login.mjs:188`） | `Network.getCookies`（`browser-login.mjs:127`）、`Storage.setCookies`（`checkin-cookie.mjs:15`） |
+   | sensenova | `"port"`（`lib/browser.mjs:324`） | `Target.attachToTarget`（`:130`）、`Fetch.requestPaused`（`:166`）、`Target.getBrowserContexts`（`:245`）、`Storage.setCookies`（`:254,333`），并用到 BiDi 连接没有的 `conn.subscribe` |
 
-| Package | What it does |
-|---|---|
-| [param-override](packages/param-override) | New API's 参数覆盖 (`param_override`): set, delete, move, copy or rewrite request fields, for some models or under conditions, or turn a request away |
-| [model-map](packages/model-map) | New API's 模型重定向 (`model_mapping`): send a model under another name, by name or `/pattern/`; replies name the model asked for |
-| [system-prompt](packages/system-prompt) | Your own system prompt on every request, or on some agents' or models', in each API's own place |
-| [session-title](packages/session-title) | Format automatic session titles with presets or your own rule (`{date}`, `{verb}`, `{topic}`), timezone-aware dates, and a visual settings page; rewrites Claude Desktop Code by default, with opt-in targets for Claude Code, Codex, DeepSeek Harness (dsh), Chat, custom matchers, and non-streamed reply sanitization |
-| [output-strategy](packages/output-strategy) | Seven composable output styles with a selection panel; off by default, cache-stable, and Codex `instructions` stay untouched |
-| [word-guard](packages/word-guard) | New API's 敏感词过滤: turn away or mask words and patterns in what users send, and in replies |
-| [company-guard](packages/company-guard) | Recognize company names, mask them with stable session aliases and restore replies, with local receipts and explicit Codex session approvals; complements Word Guard's configured-word filter |
-| [think-tags](packages/think-tags) | Take a leading `<think>`, `<thinking>` or `<thought>` block out of a reply's text, or put a Chat reply's `reasoning_content` into it (`thinking_to_content`) |
-| [empty-reply](packages/empty-reply) | Drop the end of a reply that has reasoning but no text, so Claude Code and Codex retry instead of stopping |
-| [tool-choice](packages/tool-choice) | Help providers that ignore Anthropic Messages `tool_choice` by narrowing the tools and adding an instruction on matching requests |
-| [tool-summary](packages/tool-summary) | Restore a missing `toolSummary` on OpenAI Chat tool calls when the caller's tool schema requires it (such as Antigravity's `run_command`) and an upstream relay drops it |
-| [antigravity-cloak](packages/antigravity-cloak) | Claude Code and Claude Desktop on Antigravity: break the words Antigravity turns their system prompt away for, in what Antigravity alone is sent |
-| [codex-history](packages/codex-history) | Opt-in Responses history compatibility after switching providers: remove historical ciphertext and optional item IDs while preserving readable content and tool-call pairing |
-| [history-trim](packages/history-trim) | Send a request's history smaller: fold a run of blank lines, drop a system prompt written twice and a message repeated right after itself, and cut a past tool result longer than `maxToolLength` at a word boundary |
-| [codex-image-history](packages/codex-image-history) | Reduce redundant historical image payload transmission and upstream bandwidth for Codex; current uploads, tool reads and root-task images stay. Observe mode by default, with optional legacy timestamp compatibility |
-| [agentcompass](packages/agentcompass) | [AgentCompass](https://github.com/akiiwa-games/AgentCompass) v0.6.0 routing: four capability categories (`divergence`, `coding`, `aesthetics`, `tool_operation`) with per-effort time and price, subscription quota economy, and session-affinity routing (`magpie.middleware` + opt-in `/v1/systemone`) |
+   要真正让插件在 Firefox 上完成同样的登录/续期：逐包把 `transport` 切到 `'bidi'`，并把上表调用改为 BiDi 等价；
+   其中 cookie 注入（`Storage.setCookies` → `storage.setCookies`）、`Input.*`、`Network.*` 的 BiDi 封装还需要先补进运行时。
+   另外所有包目前只拿新副本 + 升补丁号，未做真实登录验证。
+2. **没开 PR**：上游 `magpie-community/plugins` 未动；本分支只推到 fork 的 `feat/browser-w3c-bidi`。
+3. **CI 没设 `FIREFOX_TEST`**：`.github/workflows/pr.yml` 的 test job 未改；`browser-firefox.test.mjs` 与
+   `browser-bidi-consumer.test.mjs` 的真机用例在无 `FIREFOX_TEST` 绝对路径时是 skip；fork 的 `pr.yml` 只在
+   `pull_request` 触发，本分支没有 PR，所以 CI 从未运行。GitHub `ubuntu-latest` 镜像自带 Firefox 161.0，可在 test 步前加：
+   `echo "FIREFOX_TEST=$(readlink -f "$(command -v firefox)")" >> "$GITHUB_ENV"`（首次运行需经一次 PR 事件验证）。
+4. **上游 main 多出的 42 个提交未合并**（基线固定 `2979f5d4`，只报告不 rebase/merge；与目标文件无重叠）。
+5. **平台与引擎覆盖**：macOS/Linux 没有实机验证（只有路径表与参数的单元断言）；Chromium 系只验证过 msedgedriver
+   借用会话，未验证 chromedriver/Chrome；未跑全仓 `bun test`（只跑浏览器相关定向测试；全仓测试在本机有挂死先例）。
+6. **#2939 叠加对照**只在工作区 `.tmp/bidi-20261231/wt-overlay-2939`（detached 到 #2939 head `551c426d`，把本分支
+   改动三方并进 `scripts/browser.mjs` 的本地合并文件，用于跑它自己的 cdp 测试与烟测），未提交、未推送；
+   合并文件含 #2939 的 `PATIENCE = 8` / `send()` 探活改动（#2939 自己的未合并功能），不属于本分支。
+7. **Firefox `session.new` 偶发挂起**（上游已知，未向上游报告）：无头启动约 7%–19%（随时间段变化）会
+   `session.new` 永不回；根因是 `WebDriverBiDi.sys.mjs:153` 等 `browserStartupFinished`，而 `RemoteAgent.sys.mjs`
+   只在收到 `browser-idle-startup-tasks-finished`（`browser-init.js:935-941` 的 idle task）才 resolve，
+   无头下可能一直拿不到空闲时间片（Bug 1794745、1982776、1988261；1988261 的改法是改等
+   `browser-delayed-startup-finished`，已被标 RESOLVED INACTIVE）。运行时以 5 秒握手超时 + 停止重拉（最多 3 次）规避。
+   已排除「强关导致」：内部对照里 20 次正常 `browser.close` 退出序列中出现 1 次挂起，另一组 20 次强杀 0 次。
+   `stderr` 持续排空的加固只有结构性断言与本机 Bun 探针，未在 Node 或其他平台验证。
+
+## 怎么跑
 
 ```sh
-magpie plugin add @magpie-community/middleware-<name>
-magpie plugin options <name> '<json>'
+# 静态检查（在仓库根）
+deno check --no-config --no-lock --no-npm scripts/browser.mjs
+bun scripts/sync-browser.mjs --check
+bun scripts/bumped.mjs 2979f5d46358b70037c04c1c782edafd5533297b
+
+# 浏览器相关定向测试（真机用例需要 FIREFOX_TEST 绝对路径；不要跑全仓 bun test）
+cd scripts
+FIREFOX_TEST="C:/Program Files/Mozilla Firefox/firefox.exe" \
+  bun test --timeout 120000 browser-bidi.test.mjs browser-bidi-consumer.test.mjs browser-firefox.test.mjs sync-browser.test.mjs
 ```
 
-In the app, they're under Plugins › Discover › Gateway middleware, and each one's **Options** button edits its options in its row.
+修改母本 `scripts/browser.mjs` 后必须运行 `bun scripts/sync-browser.mjs` 重新生成 9 份副本；同步测试与 CI 会检查
+副本与母本逐字节一致。
 
-A middleware package is a folder under `packages/<name>/` with:
+## 参考
 
-- **`package.json`**: name `@magpie-community/middleware-<name>`, `"magpie": {"middleware": "./<name>.middleware.js", "options": {…}}`, no `main`. `options` is the example magpie offers when none are set.
-- **`<name>.middleware.js`**: exports `onRequest`, `onEvent` and/or `onResponse` ([the hooks](https://usemagpie.ai/docs/plugins#middleware)). It runs in magpie's gateway on moejs, so it is one file and imports nothing.
-- **`cases.json`** and a test that runs them with `check()` from `scripts/middleware.mjs`, which calls the hooks the way the gateway does.
-
-### Routing strategies
-
-A gateway plugin can also add routings: how one pool is ordered for a request, where the pool is a provider's accounts or keys, or a group's members. Each shows in every routing picker as `<plugin>/<name>`, beside magpie's own (smart, order, rotate, usage, pace, weight).
-
-| Package | Routings |
-|---|---|
-| [reserve](packages/reserve) | `reserve/ceiling`: fill accounts in order up to a share of their allowance (80% by default), then the next; `reserve/accounts-first`: subscriptions before API keys, keys by weight |
-
-```sh
-magpie plugin add @magpie-community/middleware-<name>
-magpie group set <id> routing=<name>/<routing>
-```
-
-A routing package is a folder under `packages/<name>/` with:
-
-- **`package.json`**: name `@magpie-community/middleware-<name>`, `"magpie": {"gateway": "./<name>.gateway.js", "options": {…}}`, no `main`.
-- **`<name>.gateway.js`**: exports `strategies`, `{<routing>: (pool, seats, options) => [indexes]}` ([the reference](https://usemagpie.ai/docs/plugins#gateway-points)). Each seat has `key`, `account`, `known`, `used`, `soon`, `pace`, `weight`, `resting` and `tokens`. A strategy has 20 ms. One that throws, or answers anything but a permutation of the seats, leaves them in their listed order. It runs on moejs, so it is one file and imports nothing.
-- **`strategies.json`** and a test that runs them with `checkStrategies()` from `scripts/middleware.mjs`: seats in, the order of their keys wanted out.
-
-## Tools for every agent
-
-These give tools to every agent magpie connects. magpie serves them on its MCP server, `/mcp/magpie/tools`, named `<plugin>_<tool>`.
-
-| Package | Tools |
-|---|---|
-| [search1api](packages/search1api) | Web search, news, agentic search, page retrieval, sitemaps and trends, with Search1API OAuth or an API key |
-| [specstream](packages/specstream) | `web_search` (live web answers with the source page of each value) and `extract` (page text from up to 20 URLs a call), with a SpecStream API key; also listed under Web search |
-| [searchapi](packages/searchapi) | `web_search` (Google's organic results with title, link and snippet, 1 to 10 a page), with a SearchApi API key; also listed under Web search |
-| [dots-search](packages/dots-search) | Xiaohongshu's Dots AI as a web search source, plus `xhs_dots_search`, `xhs_dots_note` and `xhs_dots_collect` to read a note's text, images and all comments; also listed under Web search |
-| [winfetch](packages/winfetch) | `winfetch_read` reads public HTTPS pages on Windows, following the manual system proxy per request. Optional proxy DNS for explicitly trusted hosts; no API key or browser |
-| [calc](packages/calc) | `eval` exact arithmetic in fractions, `convert` units (data, time, length, mass, angle, temperature), `date` calendar date math across time zones and DST. No network, no key |
-| [skills](packages/skills) | `search_skills` finds skills in the Library given to the calling agent, then on skills.sh; `read_skill` reads a skill's SKILL.md from the Library or GitHub. Read only, no key |
-| [modellens](packages/modellens) | `probe` checks a few named models on request (opt-in, off by default, at most 5, serially): one tiny real completion each on magpie's own local gateway, classified healthy/dead/quota_blocked/auth/error with latency |
-| [memorysql](packages/memorysql) | Cross-agent session archive and project handoff with its own local SQLite knowledge base: local agent conversations are archived by default (`capture: false` opts out), chosen sessions can be imported from a local MemorySQL app database, three-tier memory (L0 handoffs, L1 core constraints, L2 task recall & file artifacts), memory injection to chosen agents is off by default, LLM project summaries and memory tidying with undo, 11 memory/session tools and a MemorySQL page; no separate app |
-
-```sh
-magpie plugin add @magpie-community/tools-<name>
-magpie plugin            # lists each plugin's tools
-```
-
-A tools package is a folder under `packages/<name>/` with:
-
-- **`package.json`**: name `@magpie-community/tools-<name>`, `"type": "module"`, `"main": "./index.mjs"`.
-- **`index.mjs`**: exports one async plugin function that returns a `tool` hook, `{tool: {<name>: {description, args, execute(args)}}}` ([the reference](https://usemagpie.ai/docs/plugins#tools)). `args` is JSON Schema, and magpie passes the arguments on as they came, so `execute` checks them itself. A string it returns is sent as text, anything else as its JSON. Every function the module exports is taken as a plugin, so helpers go in another file.
-- a test of each tool's `execute`. `bun scripts/check.mjs` loads the plugin and checks each tool's name, description and `args`.
-
-## Web search APIs
-
-A tools package can also give magpie a web search API. It is listed in Settings › Models › Web search under its own name, after Tavily, Brave and the rest, and is added, keyed, switched off and ordered like them. magpie keeps the keys (several are tried in turn; a refused one rests), masks the query, and logs the call. magpie's own `search` hook; OpenCode ignores it.
-
-| Package | Search APIs |
-|---|---|
-| [search1api](packages/search1api) | Search1API, signed in with the plugin's Search1API OAuth or API key (no key of its own); also gives the tools above |
-| [dots-search](packages/dots-search) | 点点 (Xiaohongshu Dots), using the plugin's dedicated Chrome login profile; also gives the tools above |
-
-### Writing a web search plugin
-
-The following template shows how to implement the `search` hook:
-
-```js
-// index.mjs of @magpie-community/tools-<name>
-export const MySearch = async () => ({
-  search: {
-    myvendor: {                    // [a-z0-9-], at most 32; listed as `<name>:myvendor`
-      name: "My vendor",
-      keysURL: "https://example.com/keys",   // optional "Get a key" link
-      keyOptional: false,                    // true: it answers with no key
-      url: false,                            // true: the user gives its address, as for SearXNG
-      async execute({ query, count, key, url }, ctx) {
-        const r = await fetch(`https://example.com/search?q=${encodeURIComponent(query)}&n=${count}`, {
-          headers: { authorization: `Bearer ${key}` },
-          signal: ctx.abort,
-        })
-        // a throw with a numeric `status` is the vendor refusing the key (401, 402, 403, 429 rest it)
-        if (!r.ok) throw Object.assign(new Error(await r.text()), { status: r.status })
-        return (await r.json()).results.map((x) => ({ title: x.title, url: x.url, text: x.snippet }))
-      },
-    },
-  },
-})
-```
-
-`execute` returns `[{title, url, text?, age?}]` or `{results: [...]}`; pages with no url are dropped, and magpie strips tags and cuts the text. Any other throw is a failure and the next search API is asked. It has a quarter of a search's limit, and `ctx.abort` fires then. magpie reads the list a plugin gives from the last time the plugin loaded, so a plugin just added is listed once it has loaded. [The reference](https://usemagpie.ai/docs/plugins) does not have this yet.
-
-## Pages
-
-These add a page to magpie's window, in the app and in `magpie web`, under Plugins in the sidebar.
-
-| Package | Page | Reads |
-|---|---|---|
-| [feishu-sidebar](packages/feishu-sidebar) | Generate an AppLink to open Magpie Web in Feishu desktop’s left sidebar | none |
-| [usage](packages/usage) | Usage glance: calls, errors, tokens and cost for today, 7 or 30 days, and the models behind them | `usage:summary` |
-| [free-tokens](packages/free-tokens) | AIHOT's Token freebies in three tiers (already configured and usable / needs one more plugin / no plugin yet), with the plugin to install or the exact login step for each | none; its host part reads magpie's folder (providers/checkin) and fetches aihot.news/free-tokens.md (AIHOT's open entry for programs) once each time the plugin host starts |
-| [amp-usage](packages/amp-usage) | Amp usage: requests, input/output tokens, cache reads and writes and cache hit rate from Amp's cloud exports and legacy local threads, synced in the background into Magpie's usage ledger for its usage pages and Day card | none; its host part runs the Amp CLI, reads Amp's local thread files and reports usage to the local Magpie |
-| [day-card](packages/day-card) | Day card: a day of your usage drawn as a card (tokens, cost, each agent and its models, streak, average day), copied as a picture or saved as a PNG | `usage:day` |
-| [coding-daily](packages/coding-daily) | Coding Daily by [DemoChen](https://github.com/helloChenLei). Chinese day, week and month posters with AI teams, activity heatmaps, achievements and PNG export | `usage:day` plus a local host that reads permitted Codex and Claude Code sessions (replies and tool events), the session index, usage, masking and plugin activity. Only aggregates reach the page. |
-| [powercontext](packages/powercontext) | Connection settings for an independently deployed PowerContext service | None |
-| [nowledge-mem](packages/nowledge-mem) | Connection settings, recall and capture switches, a real connection test, and the scope of what is sent | None |
-| [agent-office](packages/agent-office) | What are my agents doing: a real WebGL 3D office with six scenes, an isometric/2D office, grouped workbench, Today usage and recent conversations | no `magpie.read`; its host part reads local session files of Claude Code, Codex, Copilot CLI, Kimi Code, dsh, Gemini CLI, Qwen Code, Pi, omp, Qoder, WorkBuddy, CodeBuddy and Grok Build, including prompts, replies and tool commands (`text:false` keeps statuses and tool names only) |
-| [model-pricing](packages/page-model-pricing) | Model rates, capabilities, exposure status and route groups by channel; detects added or removed models and hides models only in this page | none; its local service reads Magpie's local model configuration and calls the local Magpie gateway |
-| [page-usage-tree](packages/page-usage-tree) | Account usage: usage as provider -> account -> model, each level expandable, with per-account calls, errors and cost; adds the account layer Usage glance's `usage:summary` does not contain | none (its local service calls Magpie's local usage API) |
-| [page-usage-board](packages/page-usage-board) | Customizable usage board: quota cards with expiry tiers, daily/per-provider charts, 24h cache-hit and token curves, live routing, privacy masking counts, optional remote attribution; show, hide, reorder and resize modules | none (the page reads nothing through the bridge; its local service reads your usage.jsonl, magpie's usage/quota/trace API, magpie's masking switches and daily masking counts, and — for optional remote attribution — your magpie config's provider key to query the configured remote magpie) |
-| [page-model-quota](packages/page-model-quota) | Model quota: how many tokens each model has left, merged across every account and provider; each quota window is turned into tokens from your usage history and split by the model's share in it | none (its local service reads `usage.jsonl` and `quota-history.json`, and calls magpie's local quota API) |
-| [page-pelican-bench](packages/page-pelican-bench) | 127.0.0.1 local service comparing animated pelicans across selected Magpie models; manual runs, retries and scheduled checks consume provider quota. Up to 64 models at the 1-hour minimum means 1,536 scheduled calls/day theoretically, plus manual runs and retries; retains latest complete pelican HTML/SVG artwork (8 MiB total) | none; its 127.0.0.1 service calls the Magpie gateway only for user-selected manual runs/retries and explicitly enabled scheduled checks |
-| [fingerprint](packages/fingerprint) | Numeric response fingerprints to investigate suspected model substitution across providers, with shared challenges, candidate rankings, local evidence and JSON export | none (its local service calls magpie’s gateway; sampling uses provider quota) |
-| [chat](packages/chat) | Chat with magpie's models, your MCP servers, instructions and skills, by Magic_zero ([Magiczerowxy](https://github.com/Magiczerowxy)). Has a host part: a local service the page goes to | none (its service calls magpie's gateway) |
-| [window-warmup](packages/window-warmup) | Window warmup: send one fixed short message ("hi", max_tokens 16) to a provider, account and model you pick, right after its quota window resets, daily at set times or every few hours, so the next subscription window opens early, by [YangHonghang](https://github.com/YangHonghang). Has a host part: a local service on 127.0.0.1 the page goes to | none; its service calls magpie's gateway and reads magpie's providers.json (keys only as sha256 fingerprints, plus key names and account models) and model cache. Each send uses the chosen account's quota |
-| [agent-console](packages/agent-console) | Drive the Agent CLIs on this computer (Claude Code, Codex, Cursor, Copilot, OpenCode, Pi, Devin, dsh) with a timeline, Git changes, files and a terminal, by [qingnian108](https://github.com/qingnian108). Has a host part: a gate and a daemon on 127.0.0.1, started when the page opens | none (its daemon runs the Agent CLIs you pick, in the projects you open) |
-| [page-harnessweight](packages/page-harnessweight) | Compare the agent harnesses behind the gateway: tokens, cache, failures, latency and estimated tool-definition size. Has a local service and a read-only gateway hook, by [webkubor](https://github.com/webkubor) | none (the service reads the local usage ledger and the local gateway's agent names and icon keys; the hook records tool names and numerical usage metadata locally) |
-| [ua-switcher](packages/ua-switcher) | Switch the User-Agent (and companion identity headers) magpie sends upstream — Codex CLI, pi, ZCode, opencode, Antigravity or a custom profile — from a local web page, effective immediately. Has a host part: a local service on 127.0.0.1 and an OpenCode `chat.headers` hook | none (writes resolved headers to `providers.json`, preserves existing user headers unless overridden, and checks `@openai/codex` on npm when `autoVersions` is enabled) |
-| [page-account-map](packages/page-account-map) | Billing & account map: local-first AI subscription and billing tracker supporting direct payment cards or App Store / Google Play billing accounts, live Magpie 5h/7d quota windows, interactive spend timeline, adaptive topology graph, multi-currency FX, renewal calendar, privacy mask and JSON backup, by [huangguang1999](https://github.com/huangguang1999). Has a host part: a zero-dependency local service, always on `127.0.0.1` (port `3507` by default), serving only this computer and guarded by a per-start page token and Host/Origin checks | none (its local service reads only the quotas magpie last read, `/v1/magpie/quotas?kept=1`, and no magpie file; it writes only to `<magpie-config-dir>/magpie-account-map/ledger.json` with mode `0600`, and leaves an unreadable ledger untouched) |
-| [page-tools](packages/page-tools) | MCP Tools: local MCP Toolbox and bilingual control panel exposing four loopback Streamable HTTP MCP servers (`/mcp/search` 3-tier priority web search across Codex Responses, Perplexity `/search`, and Magpie keyless websearch; `/mcp/skills` hot-reloading SEP-2640 skill manuals; `/mcp/image` image generation through the image models enabled in the local Magpie with live model selection; `/mcp/gemini-api` official google-gemini/gemini-api-cli v0.8.0 routed through Magpie's `/v1/magpie/native/google` by default with per-tool toggles), by [ClickPM](https://github.com/ClickPM). Has a host part: a zero-dependency local service strictly on `127.0.0.1` (port `3432` by default), guarded by a per-start page token, Host check and JSON-only POSTs; the gemini-api binary is downloaded only when you click Install (github.com/google-gemini/gemini-api-cli v0.8.0, 32 MiB cap, SHA-256 pinned) | none (stores `config.json` `0600`, `tools-mcp-token` `0600` and signed media under `<magpie-config-dir>/plugin-data/page-tools/`; neither reads nor writes Magpie's own config; routes `gemini-api` through Magpie's local `/v1/magpie/native/google` by default or sends user-entered manual keys directly to `generativelanguage.googleapis.com`; sends configured API keys only to the gateway or Perplexity URL you configure when you run a search or test, and search queries/fetch URLs to magpie's local `/mcp/magpie/web-search`) |
-| [page-fleet](packages/page-fleet) | Fleet: multi-device agent sync board and dual-source (local MCP Hub + optional remote model gateway) request ledger, with the `magpie-fleet` CLI bundled in the same package for atomic nine-client sync and rollback, by [ClickPM](https://github.com/ClickPM). Has a host part: a zero-dependency Bun + SQLite service on `127.0.0.1` (port `3431` by default); `listenLan: true` requires TLS and explicit non-loopback Fleet/Magpie URLs. UI routes use a per-start page token and Host checks; device admin is served only over an owner-only `0600` Unix socket; provisioned gateway keys block all models (`models: ["-"]`) and reach every Library MCP server by default (or only the Library servers/tools configured in `mcpServers`) | none (stores `fleet.db`, WAL/SHM, and `admin.sock` under `<magpie-config-dir>/plugin-data/page-fleet/` with private permissions; polls local Magpie usage only when `magpie-admin-key` is provided, and an optional remote model ledger only when `model-keys.json` is provided; writes nothing directly to Magpie's config files) |
-
-```sh
-magpie plugin add @magpie-community/page-<name>
-```
-
-A page package is a folder under `packages/<name>/` with:
-
-- **`package.json`**: name `@magpie-community/page-<name>`, no `main`, and `"magpie": {"page": {"title", "file", "icon"}, "permissions": [...], "options": {…}}` ([the reference](https://usemagpie.ai/docs/plugins#pages)). `permissions` lists the reads the page makes, and magpie refuses any other. Declare only what it reads.
-- **the page**: HTML, CSS and scripts in files. It runs in a sandboxed frame with no network (`connect-src 'none'`) and no inline scripts. It talks to magpie only through `_magpie/bridge.js`: `magpie.ready`, `magpie.read(name, params)`, `magpie.options.get/set` (at most once a second), and `magpie.theme` with `onTheme`, whose `--magpie-*` variables it styles itself by.
-- a test that the page's scripts read only what `permissions` declares and reach no network, and of what it draws from a read.
-- optionally a host part: `main` with the OpenCode v1 form `export default {id, server}`, where `server(input, options)` starts a service on 127.0.0.1 that the page navigates its frame to. Such a service guards every route with a token only its own page gets, and checks `Host` ([chat](packages/chat) is the example).
-
-## Gateway hooks
-
-Like middleware, these run on the requests agents send, but in magpie's Bun host rather than on moejs, so one can wait on a service, keep state and import Node's built-ins. They require Magpie 0.1.1273 or newer and declare `magpie.hooks`.
-
-| Package | What it does |
-|---|---|
-| [powercontext](packages/powercontext) | [PowerContext](https://github.com/oceanbase/powercontext) recall and opt-in completed-conversation capture; no client MCP or skill required |
-| [nowledge-mem](packages/nowledge-mem) | [Nowledge Mem](https://mem.nowledge.co) recall, Context Bundle or Working Memory, per-harness provenance and opt-in conversation import as Mem Threads, automatic for every harness behind Magpie |
-| [aelios](packages/aelios) | [Aelios](https://github.com/Aelios-project/Aelios) recall before each turn from your own Aelios on Cloudflare, and opt-in recording of each turn so Aelios can remember it |
-| [respire-memory](packages/respire-memory) | [Respire](https://github.com/risense-ai/respire-magpie): per-turn recall and complete policy reads, automatic process diaries, and grounded experience archival with readback; storage runs after reply completion |
-| [notify](packages/notify) | A push to ntfy, Bark, Gotify, Server酱, Feishu, DingTalk, WeCom, Telegram or a webhook when an agent's turn is done or fails, after it ran `minMinutes` or longer, and when a subscription account needs signing in again |
-| [page-harnessweight](packages/page-harnessweight) | Tracks in-flight request counts in memory and records tool-definition sizes and usage metadata after responses; never modifies requests |
-
-Use the same plugin management commands as middleware:
-
-```sh
-magpie plugin add @magpie-community/gateway-powercontext
-magpie plugin add @magpie-community/gateway-nowledge-mem
-magpie plugin add @magpie-community/gateway-aelios
-magpie plugin add @magpie-community/gateway-notify
-```
-
-Installed plugins use **Plugins › Installed › Options** and the normal on/off
-switch. Deploy PowerContext yourself using its
-[official installation walkthrough](https://powercontext.oceanbase.io/en/docs/get-started/quickstart/),
-then configure the Server URL and service key in the plugin's connection page
-or Options. The Scope ID is optional: without one, the service resolves the
-session/workspace binding or its default Scope. Use Magpie **0.1.1531 or newer**
-for page saves to reach hooks on the next request; earlier hook-capable versions
-need a Magpie restart after saving page options.
-No Server URL is assumed and capture defaults to off;
-remote/shared-key recall and capture each need a separate opt-in. The package calls an existing
-Server; it does not provision services or manage processes. See the
-[plugin README](packages/powercontext).
-
-Nowledge Mem needs no deployment of its own: the hook takes the endpoint and
-key from the plugin page, or from `NMEM_API_URL` and `NMEM_API_KEY` in Magpie's
-environment, and falls back to a local Mem at `http://127.0.0.1:14242`. Recall
-and the Context Bundle are on; importing conversations is off until enabled.
-Tools are Mem's own MCP server, added once in Library › MCP; the package adds
-no Library entry. Recall and saving include direct local requests and the
-sharing key Magpie writes into your own agents on this computer (`magpie-key`,
-Magpie 0.1.2210+); other gateway keys and remote requests stay out. **Test
-connection** checks the saved connection from a loopback helper; save changes
-first. Harness prompts and commands stay with the harnesses. See the
-[plugin README](packages/nowledge-mem).
-
-The asynchronous hook API shipped in Magpie 0.1.1273; see the
-[released host contract](https://github.com/yetone/magpie/blob/v0.1.1273/docs/subsystems/gateway-request-hooks.md).
-
-A gateway hook package is a folder under `packages/<name>/` with:
-
-- **`package.json`**: name `@magpie-community/gateway-<name>`, `"magpie": {"hooks": "./<name>.hooks.mjs", "options": {…}}`, no `main`.
-- **`<name>.hooks.mjs`**: exports async `onRequest(body, ctx)` to add context. Optional `onResponse(reply, ctx)` observes a completed reply through a bounded, best-effort notification. The hooks share request-local `ctx.state`. Client tool declarations and execution loops remain client-owned.
-- tests that call the hooks the way the gateway does, with any service they talk to faked.
-
-## Agents
-
-These add an agent magpie has no setup of its own for. Once added, the agent is
-on magpie's Agents page like the ones magpie ships with: pick one of magpie's
-models in its row and magpie writes it into the agent's config, and switching
-it off puts the config back.
-
-| Package | Agent |
-|---|---|
-| [aemeath](packages/aemeath) | [Aemeath](https://github.com/rushsinging/aemeath): `~/.agents/aemeath.json`, through magpie's OpenAI-compatible gateway; restart aemeath after choosing a model |
-| [chatcut](packages/chatcut) | [ChatCut](https://chatcut.io): a separate Magpie connection in `~/.config/chatcut/magpie.json`, using ChatCut's isolated Codex harness; requires the companion Desktop release |
-| [aider](packages/aider) | [Aider](https://aider.chat): `~/.aider.conf.yml`, through litellm's `openai/` prefix |
-| [nanobot](packages/nanobot) | [nanobot](https://github.com/HKUDS/nanobot): Magpie's model becomes nanobot's default preset, and Library gives it MCP servers and default-workspace skills; restart nanobot after MCP changes |
-| [reasonix-desktop](packages/reasonix-desktop) | [Reasonix 1.x](https://github.com/esengine/DeepSeek-Reasonix/tree/main-v2) Desktop and CLI: reversible global TOML/dotenv bridge; restart Reasonix after choosing a model. Separate from the built-in Studio 2.x adapter |
-| [deepzora](packages/deepzora) | [Deepzora](https://github.com/SivanCola/deepzora) Desktop, CLI and ACP: reversible global TOML/dotenv bridge; restart Deepzora after choosing a model |
-| [bub](packages/bub) | [Bub](https://bub.build): `~/.bub/config.yml`, as the `magpie:` provider (needs Bub 0.5.1 or later) |
-| [kilo](packages/kilo) | [Kilo Code](https://kilo.ai): `~/.config/kilo/kilo.jsonc`, through an OpenAI-compatible provider |
-| [junie](packages/junie) | [Junie CLI](https://junie.jetbrains.com/): an explicit `/v1/models` seed for its full picker and Magpie's selected model as the launch default; no LiteLLM |
-| [kimi-desktop](packages/kimi-desktop) | Ordinary [Kimi desktop](https://www.kimi.com/) Work, through its authenticated local runtime; not Kimi Code CLI |
-| [pi-desktop](packages/pi-desktop) | Pi-Desktop (the desktop app, not the Pi CLI): magpie keeps a Pi-Desktop plugin folder, `~/.config/magpie-pi-desktop/plugin`, that adds it as a model provider with its current models and their thinking levels; load it once in Pi-Desktop, choose the model there |
-| [pig](packages/pig) | [PiG](https://github.com/MichaelKinsy/PiG): Magpie's endpoint and model catalog in `~/.pig/agent/models.json`, and the model PiG starts on (`defaultProvider`/`defaultModel` in `settings.json`) picked on the Agents page |
-| [type4me](packages/type4me) | [Type4Me](https://github.com/joewongjc/type4me), macOS voice input: `~/Library/Application Support/Type4Me/magpie-agent.json`, for its LLM post-processing |
-| [opencodereview](packages/opencodereview) | [Open Code Review](https://github.com/alibaba/open-code-review) (`ocr`): `~/.opencodereview/config.json` as a custom Anthropic provider, so `ocr review` / `ocr scan` run on magpie's models |
-| [nowledge-mem-agent](packages/nowledge-mem-agent) | [Nowledge Mem / AI Now](https://mem.nowledge.co/): choose Default, AI Now and Background models through Magpie, with recovery journaling; separate from the Nowledge memory recall/capture gateway plugin |
-| [minimax-design](packages/minimax-design) | [MiniMax Design](https://design.minimax.io), the local multimodal creation studio: one custom-model entry in `%APPDATA%\@hilo\desktop\hub-config.json` whose model menu follows magpie's list; Windows only |
-| [minimax-design-mac](packages/minimax-design-mac) | [MiniMax Design](https://design.minimax.io), the local multimodal creation studio — the macOS edition of the Windows-only `minimax-design` agent (same agent id): one custom-model entry in `~/Library/Application Support/@hilo/desktop/hub-config.json`, split at Design's 50-model limit, model menu follows magpie's list; macOS only |
-| [eta](packages/eta) | [Eta](https://github.com/Lingwcy/eta): connect-only local gateway integration; choose models and routing groups in Eta’s own picker after restarting. Requires Eta 0.1.164 or later |
-| [rhino9-ai](packages/rhino9-ai) | [Magpie-Rhino](https://github.com/mikidaren/Magpie-Rhino) for Rhino 9 on Windows, with Magpie models, custom groups and routing strategies through Rhino MCP. Install the companion `.yak`, restart Rhino once, then open its AI panel and choose **Magpie**; no command required |
-| [pine](packages/pine) | [Pine](https://github.com/pmndre/pine): magpie's endpoint and model catalog in `~/.pine/models.json`, and the model Pine starts on (`defaults.model` in `pine.json`) picked on the Agents page; restart Pine after a change |
-| [zycode](packages/zycode) | [zycode](https://github.com/zy1233/pi-python) (`zypi`, the VS Code extension, the ACP agent): Magpie's model in the `[model]` table of `agent.toml` in zycode's home (`~/.zycode`, or `~/.pi-python` before `zycode migrate-home`), set by a host part that finds the home as zycode does and puts the files back byte for byte; restart zycode after choosing a model |
-| [meowcode](packages/meowcode) | [MeowCode](https://github.com/MuLiuSaMa/MeowCode): magpie's models in MeowCode's own model list, written to an overlay file beside its settings that MeowCode reads at start-up; restart MeowCode after choosing a model |
-| [lorca](packages/lorca) | [Lorca](https://lorca.app): `~/.lorca/credentials.json` as a custom provider, mirroring Magpie's models with thinking levels and MCP support via `~/.lorca/mcp.json` |
-| [finch](packages/finch) | [Finch](https://finchwork.app/): Magpie's chosen model written into Finch's supported external-model integration file (`~/.finch/config/integrations/magpie.json`), which Finch imports and syncs on the file change with no restart |
-| [reeve](packages/reeve) | [Reeve](https://github.com/MokitaStark/reeve-releases): `~/.config/reeve/models.json`, with automatic model sync, cache pricing, and local fallback |
-| [freefall](packages/agent-freefall) | [Freefall](https://github.com/walidboulanouar/freefall) screen agent, via the planner in `~/.config/freefall/config.toml`. Start `freefall serve` before opening the Mac app. |
-| [freehand](packages/agent-freehand) | [FreeHand](https://github.com/microsoft/FreeHand): `~/.freehand/config.json` through its `gateway` route; Library gives it instructions and skills; restart freehand after a change |
-| [best-agent](packages/agent-best-agent) | [Best Agent](https://github.com/Simon-He95/best-agent-releases): `~/.best-agent/provider.json` through magpie's OpenAI-compatible gateway, preserving and restoring previous OAuth or API-key settings; restart best-agent after choosing a model |
-| [openfish](packages/agent-openfish) | [OpenFish](https://github.com/Eas00000n/OpenFish): `~/.openfish/config.json` through its custom OpenAI-compatible provider, with `utilityModel` and `vision` following the picked model; restart OpenFish after a change |
-
-```sh
-magpie plugin add @magpie-community/agent-<name>
-```
-
-An agent package is a folder under `packages/<name>/` with:
-
-- **`package.json`**: name `@magpie-community/agent-<name>`, `"magpie": {"agent": "./<name>.agent.js"}`, and no `main` unless the agent needs a runtime (below).
-- **`<name>.agent.js`**: exports `agent` (where the agent keeps its model) and, if it needs more than the model, `connect` (the other keys to write) ([the reference](https://usemagpie.ai/docs/plugins#agents)). It runs in magpie on moejs, so it is one file and imports nothing.
-- a test of what `connect` returns.
-
-An agent that needs more than moejs gives it (a timer, a file watched, a
-value carried into the app's own config while it runs) keeps its
-`<name>.agent.js` as above and adds a Bun module as the package's `main`,
-run in the plugin host as a provider plugin's is (kimi-desktop and
-reasonix-desktop do). It is still an agent: magpie lists a package that
-declares `magpie.agent` under Agents, on GitHub too, `main` or not, and its
-Installed row wears Provider only when that module serves a provider.
-
-## Skills
-
-Agent skills for magpie users, in `skills/<name>/SKILL.md`.
-
-| Skill | What it does |
-|---|---|
-| [magpie-setup](skills/magpie-setup) | Lets an agent set magpie up as the user asks, through its own `magpie` commands: keys and subscriptions, an agent's model, routing groups with fallbacks and time-of-day rules, gateway keys with budgets, and MCP servers and instructions shared with every agent |
-| [magpie-quota](skills/magpie-quota) | Lets an agent check what is left of every subscription, coding plan and key balance magpie has (`magpie quota --json`), and wait for allowance to come back |
-| [magpie-sessions](skills/magpie-sessions) | Lets an agent search what was said in every agent's sessions on this computer (`magpie sessions search`) and read the session a hit is in (`magpie sessions show`) |
-| [magpie-api](skills/magpie-api) | Teaches an agent magpie's own HTTP API: what is left of every subscription, plan and key (`/v1/magpie/quotas`), the models on now (`/v1/models`), and which model a routing group picked for a session and what it fell back from (`/v1/magpie/route`) |
-
-In magpie, they are first under Library › Market › Skills. Elsewhere:
-
-```sh
-npx skills add magpie-community/plugins --skill magpie-setup
-npx skills add magpie-community/plugins --skill magpie-quota
-npx skills add magpie-community/plugins --skill magpie-sessions
-npx skills add magpie-community/plugins --skill magpie-api
-```
-
-## Use
-
-magpie:
-
-```sh
-magpie plugin add @magpie-community/opencode-<name>-auth
-magpie plugin login <provider id>
-```
-
-In the app, the Plugins tab lists these packages: install one there, then
-sign in.
-
-OpenCode, in `opencode.json`:
-
-```json
-{ "plugin": ["@magpie-community/opencode-<name>-auth"] }
-```
-
-then `opencode auth login`.
-
-## Writing a package
-
-Each package is a folder under `packages/<name>/`:
-
-- **`package.json`**
-  - name: `@magpie-community/opencode-<name>-auth`
-  - `"type": "module"`, `"main": "./index.mjs"`
-  - version, `"license": "MIT"`
-  - no runtime dependencies unless one is really needed. Bun's and Node's
-    `fetch`, `crypto` and `fs` usually cover it.
-- **`index.mjs`**
-  - Exports one async plugin function, as OpenCode's `Plugin` type
-    describes.
-  - Returns an `auth` hook: `{ provider, loader, methods }`.
-    - A browser sign-in is `{ type: "oauth", label, prompts?, authorize }`.
-      `authorize` returns `{ url, instructions, method: "auto" | "code", callback }`.
-    - A key is `{ type: "api", label }`.
-    - `loader(getAuth, provider)` returns what the AI SDK is given:
-      `baseURL`, `apiKey`, `headers` and a `fetch` that signs each request
-      and refreshes the token (saving it with `client.auth.set`).
-    - Keep Magpie's provider credentials owned by the host: use `getAuth`
-      for the selected account.
-  - A provider that models.dev doesn't list is declared in a `config` hook
-    that sets `config.provider[<id>] = { name, npm, api, models }`. The npm
-    field names the AI SDK package the models speak:
-    `@ai-sdk/openai-compatible` (chat completions), `@ai-sdk/openai`
-    (Responses) or `@ai-sdk/anthropic` (Messages).
-  - A list the account decides goes in the `provider: { id, models(provider, { auth }) }`
-    hook.
-  - A daily check-in (签到) the vendor rewards goes in the `auth` hook as
-    `checkin(getAuth, provider)`. magpie calls it once a day for each
-    signed-in account while the user has it on (Settings → Usage →
-    Plugins), and shows what came of it on the account's Usage card. It
-    returns `{ outcome, credit?, streak?, message?, until? }`, `outcome` being
-    `claimed` (checked in now), `done` (already today), `ineligible`,
-    `inactive` (no check-in event now), `captcha` or `failed`; a throw is
-    `failed` with its message, and only `failed` is tried again that day.
-    `until` (RFC 3339) is when the vendor's own day turns, if not at
-    Beijing midnight: magpie asks again then (Qoder's opens at 10:00 UTC+8).
-    Never solve a captcha: return `captcha` and the user checks in in the
-    vendor's app. Needs magpie with the hook (after v0.1.1083);
-    [the contract](https://github.com/yetone/magpie/blob/main/docs/subsystems/provider-plugins.md#a-plugins-daily-check-in).
-- **`README.md`**: what the package signs in to, how, where the sign-in is
-  kept, and the models.
-
-The provider id is the one magpie's built-in subscription has (`grok`,
-`zcode`, `workbuddy`, `commandcode-plan`, …). While magpie still has the
-built-in, the plugin's provider shows as `<id>-plugin`. Once the built-in
-is gone, it takes over the same id, so an agent set to `<id>/<model>` keeps
-working.
-
-## Write your own
-
-Keep it in your own repository and give it the `magpie-plugin` topic on
-GitHub ([A plugin from your own repository](#a-plugin-from-your-own-repository));
-it doesn't need to come here.
-
-The reference is [usemagpie.ai/docs/plugins](https://usemagpie.ai/docs/plugins): [tools](https://usemagpie.ai/docs/plugins#tools), [pages](https://usemagpie.ai/docs/plugins#pages), [gateway points](https://usemagpie.ai/docs/plugins#gateway-points) (routing strategies among them), [middleware](https://usemagpie.ai/docs/plugins#middleware) and [agents](https://usemagpie.ai/docs/plugins#agents). [Quick start](https://usemagpie.ai/docs/plugins#quick) is the shortest way in.
-
-Start from the package of the same kind here and rename it:
-
-- a tool: [calc](packages/calc);
-- a page: [usage](packages/usage);
-- a routing: [reserve](packages/reserve);
-- middleware: [think-tags](packages/think-tags);
-- an agent: [aider](packages/aider);
-- a subscription: [zen-free](packages/zen-free).
-
-Try it from its folder before publishing, in a sandbox HOME:
-
-```sh
-magpie plugin add ./packages/<name>
-magpie plugin
-```
-
-## Checking a package
-
-```sh
-bun scripts/check.mjs [<name>]        # loads each plugin and checks its hooks; signs in to nothing
-MAGPIE=/path/to/magpie scripts/try.sh <name> [login <id> | provider test <id>-plugin]
-```
-
-`try.sh` runs magpie in a sandbox HOME (`.sandbox/<name>`), so your own
-magpie, agents and sign-ins are left alone.
-
-A built or vendored file that can't be read line by line (a bundle, a
-minified library) ships as it is committed, so a pull request that changes
-one has it rebuilt from its recipe in `scripts/built.mjs`, which must give
-the same bytes. A new such file needs a recipe there first, on main: the
-check runs main's copy of the script. `node scripts/built.mjs` rebuilds
-every recipe.
-
-The tests run on Bun, from a checkout of this repository: some use helpers in
-`scripts/`, so a package folder copied out on its own can't run all of its own.
-Several refuse to run in your real home folder, so give them a new one:
-
-```sh
-HOME=$(mktemp -d) bun test packages/<name>   # leave the folder out for every package
-```
-
-On Windows `USERPROFILE` names the home folder, so set both, in a PowerShell
-window you close afterwards:
-
-```powershell
-$tmp = Join-Path $env:TEMP ("hometest-" + (Get-Random)); New-Item -ItemType Directory $tmp
-$env:HOME = $tmp; $env:USERPROFILE = $tmp
-bun test packages/<name>
-```
-
-## License
-
-MIT
-
-## The market
-
-`registry.json` is the list magpie's Plugins tab suggests, and it lists
-the packages in `packages/` and nothing else. An entry that signs in to
-nothing has a `"kind"` and no `providers`: `"middleware"` for gateway
-middleware and routing strategies, `"tools"`, `"page"` or `"agent"`. A
-package that declares `magpie.agent` is `"agent"`, with a `main` or
-without. magpie fetches it every few hours and keeps a copy built into the
-app for when it can't. A package here has an entry with its npm `package`,
-a `name`, `providers` (the provider ids it signs in to), an `icon` (one
-magpie has, or none) and a `summary` in English and Chinese
-(`{"en": …, "zh": …}`).
-
-### A plugin from your own repository
-
-`packages/` and `registry.json` hold magpie-community's own plugins. What
-they hold, this repository distributes under its name, so a plugin kept in
-its author's repository is never listed here, and a pull request that adds
-one is closed. A rights holder asked us to take down a plugin listed that
-way (magpie-bohr, d68d7524).
-
-List yours yourself: publish it to npm from your repository, and give the
-repository the **`magpie-plugin`** topic on GitHub. magpie's Plugins page
-shows it within minutes under "Unofficial, on GitHub", from your
-repository and under your name, marked as reviewed by nobody. Nothing here
-changes. Two checks hold this: `scripts/check.mjs` fails an entry for a
-package outside `packages/`, and the pull request's `ours-only` job fails a
-new folder in `packages/` from anyone but the repository's owner or a
-collaborator.
-
-### One channel already listed
-
-Duplicates are judged by channel, not by the shape of the package. A
-channel is the vendor service a provider id signs in to, so `astudio` and
-`hub-astudio` are one channel. A channel counts as listed when any entry
-has it, including an aggregate package that names it in its `providers`
-array.
-
-A new standalone package for a listed channel says how it differs from
-the entry already there: how it signs in, which endpoint it calls, what it
-supports, and what it can do that the existing entry can't. That goes in
-three places: the pull request, the package's README and its registry
-`summary` (en and zh), so a user can tell which one to install. A package
-that can't name a difference is not merged. Two entries for one channel
-that are both kept say in their READMEs and summaries what they share,
-such as one account's credit pool
-([#614](https://github.com/magpie-community/plugins/issues/614)).
-
-## Publishing
-
-A version bump pushed to `main` ships itself, two ways
-(`.github/workflows/publish.yml`):
-
-- **dist**: every package's version is packed onto the `dist` branch
-  (`scripts/dist.mjs`): `tgz/<file>` and `index.json`, which names each
-  version's tarball and its sha512. magpie (0.1.1243 and later) installs a
-  `@magpie-community` package from there whenever npm doesn't have the
-  version: a new package, or one npm refused. It installs a tarball only
-  when the sha512 matches. This needs nobody, so **a new plugin is merged
-  as soon as its review is done**; it never waits for npm.
-- **npm**: every version npm doesn't have yet is published. npm tries
-  trusted publishing (OIDC) first, which needs the package to name
-  `publish.yml` as its Trusted Publisher on npmjs.com with `npm publish`
-  allowed. A trust made since 2026-09-03 allows only `npm stage publish`
-  unless told otherwise, so make it with `--allow-publish`:
-
-  ```sh
-  npx npm@latest trust github <package> --file publish.yml \
-    --repo magpie-community/plugins --allow-publish \
-    --registry=https://registry.npmjs.org/ -y
-  ```
-
-A package's first version can't go through trusted publishing: a Trusted
-Publisher is set on a package that exists, and setting one takes an
-owner's 2FA. Until an owner of the magpie-community npm org
-publishes it and sets its Trusted Publisher as above, magpie serves it
-from `dist`, and the publish run notes it without failing.
-
-An owner does all of it with one command, from any checkout:
-
-```sh
-sh scripts/owner.sh            # --dry-run says what it would do
-```
-
-It first-publishes every package npm doesn't have and makes its Trusted
-Publisher, makes again (with npm publish allowed) the Trusted Publisher of
-every package whose version npm lacks, and runs `publish.yml` for those.
-It works from origin/main, skips what is up to date, and asks for 2FA in
-the browser. The repository's `NPM_TOKEN` secret, a granular token with 2FA
-bypassed, still publishes a first version while npm lets such tokens
-publish (npm plans to end that in January 2027).
-
-A pull request's `on-npm` check notes any package not on npm yet. It is
-not a reason to hold the merge.
+- 上游仓库：`magpie-community/plugins`；原仓库根 README（插件总表）见基线 `2979f5d4:README.md`，本分支按任务要求把它改成上面的任务介绍。
+- 本任务工作区：`S:\apps\llm\agentwork\.tmp\bidi-20261231\`（`plugins-bidi` 集成克隆、`push-ledger.md` 推送台账、
+  `baseline-logs/` 与 `edge-recheck/` 等证据、`upstream-ref/` 的 Firefox 源码与 Bugzilla 记录）
